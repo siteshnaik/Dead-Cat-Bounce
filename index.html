@@ -1,0 +1,1910 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dead Cat Bounce - trading &amp; street economy sim</title>
+<link rel="icon" href="data:,">
+<!--
+  DEAD CAT BOUNCE
+  A single-file trading and street-economy game. No dependencies, no network.
+  Every company, headline and dollar in here is fictional.
+
+  FILE MAP
+    1. CSS      Look and feel. Effects are opt-in classes on <body> (fx-blur, fx-glow),
+                so the Low preset never pays for them.
+    2. HTML     Static shell. Panel contents are filled in by the UI script.
+    3. ENGINE   Pure game logic: no DOM, no timers. One call to tick() = 6 game minutes.
+    4. UI       Rendering, sound, settings, input, autosave and the main loops.
+
+  The simulation runs on a fixed step, separate from drawing, so the maths is
+  identical at 15, 30 or 60 FPS.
+-->
+<style>
+/* ---------- Tokens ---------- */
+:root{
+  --bg:#07090c; --panel:#0d1218; --panel2:#121922; --line:#212c39; --line2:#33424f;
+  --text:#d8e0e9; --muted:#8492a3; --green:#1fe08a; --red:#ff4d64; --amber:#ffb224;
+  --mono:ui-monospace,"Cascadia Mono",Consolas,"SF Mono",Menlo,monospace;
+  --sans:"Segoe UI",system-ui,-apple-system,Roboto,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--text);font:14px/1.45 var(--sans);overflow:hidden}
+button,input{font:inherit;color:inherit}
+h2,h3,p{margin:0}
+.num,.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.g{color:var(--green)}.r{color:var(--red)}.a{color:var(--amber)}.m{color:var(--muted)}
+.right{text-align:right}
+[hidden]{display:none!important}
+
+/* ---------- Shell ---------- */
+#app{height:100%;display:flex;flex-direction:column}
+header{display:flex;align-items:stretch;background:var(--panel);border-bottom:1px solid var(--line)}
+.brand{padding:10px 16px;border-right:1px solid var(--line);min-width:168px}
+.brand b{display:block;font-size:14px;letter-spacing:.02em;color:var(--amber)}
+.brand .num{font-size:13px}
+.speeds{display:flex;align-items:center;gap:4px;padding:0 14px;border-right:1px solid var(--line)}
+.stat{position:relative;padding:8px 18px;border-right:1px solid var(--line);min-width:138px}
+.stat label{display:block;font-size:12px;color:var(--muted)}
+.stat .num{font-size:18px;font-weight:600;white-space:nowrap}
+.stat.net .num{font-size:22px;line-height:1.2}
+.stat.net{flex:1;min-width:190px}
+.stat.net #hDay{font-size:13px;font-weight:400;margin-left:8px;text-shadow:none}
+.flash{position:absolute;inset:0;opacity:0;pointer-events:none;background:var(--green)}
+.tools{display:flex;align-items:center;gap:6px;padding:0 14px}
+nav{display:flex;background:var(--panel);border-bottom:1px solid var(--line);overflow-x:auto;scrollbar-width:none}
+nav button{background:none;border:0;border-bottom:2px solid transparent;padding:9px 18px;color:var(--muted);cursor:pointer;white-space:nowrap}
+nav button:hover{color:var(--text)}
+nav button.on{color:var(--text);border-color:var(--amber)}
+#wire{display:flex;gap:10px;align-items:center;padding:6px 16px;background:#0a0e13;border-bottom:1px solid var(--line);font-size:13px;min-height:33px}
+#wire b{color:var(--amber);font-weight:600}
+#wireText{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+main{flex:1;min-height:0;position:relative}
+.tab{position:absolute;inset:0;overflow:auto;padding:12px}
+
+/* ---------- Panels ---------- */
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:4px;min-width:0}
+.panel>h3,.phead{font-size:13px;font-weight:600;padding:9px 12px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:8px}
+.body{padding:12px}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:12px;align-items:start}
+.stack{display:grid;gap:12px;min-width:0}
+#t-market{display:grid;grid-template-columns:252px minmax(0,1fr) 312px;gap:12px;align-items:start}
+.kv{display:flex;justify-content:space-between;gap:12px;padding:4px 0}
+.kv>span:first-child{color:var(--muted)}
+.kv .num{text-align:right}
+.note{color:var(--muted);font-size:13px;margin-top:8px}
+.note .num{font-family:inherit}
+.empty{padding:16px 12px;color:var(--muted)}
+
+/* ---------- Controls ---------- */
+.btn{background:var(--panel2);border:1px solid var(--line2);border-radius:3px;padding:6px 12px;cursor:pointer;white-space:nowrap}
+.btn:hover{border-color:var(--muted)}
+.btn.on{background:var(--amber);border-color:var(--amber);color:#171003;font-weight:600}
+.btn.sm{padding:3px 9px;font-size:13px}
+.btn.buy{background:var(--green);border-color:var(--green);color:#03170d;font-weight:700}
+.btn.sell{background:var(--red);border-color:var(--red);color:#1d0307;font-weight:700}
+.btn.big{width:100%;padding:11px;margin-top:10px;font-size:15px}
+#ticket .btn.big{position:sticky;bottom:0;z-index:2}  /* the trade button stays reachable on short screens */
+.btn:disabled{opacity:.42;cursor:not-allowed}
+.btn:active:not(:disabled){transform:translateY(1px)}
+:focus-visible{outline:2px solid var(--amber);outline-offset:1px}
+.seg{display:flex;gap:4px;flex-wrap:wrap}
+.seg .btn{flex:1;padding:6px 6px}
+.field{margin:10px 0}
+.field>label{display:block;color:var(--muted);font-size:13px;margin-bottom:4px}
+input[type=text]{width:100%;background:#080c11;border:1px solid var(--line2);border-radius:3px;padding:8px 10px;font-family:var(--mono)}
+input[type=checkbox]{accent-color:var(--amber);width:16px;height:16px}
+input[type=range]{accent-color:var(--amber)}
+
+#ticket .field{margin:7px 0}
+#ticket .kv{padding:2px 0}
+#ticket .note{margin-top:4px}
+.amount{display:grid;grid-template-columns:minmax(0,1fr) 168px;gap:6px;align-items:end}
+.amount .btn{padding:7px 2px}
+
+/* ---------- Watchlist ---------- */
+.wrow{display:grid;grid-template-columns:54px 1fr 74px;gap:8px;align-items:center;width:100%;padding:7px 12px;background:none;border:0;border-bottom:1px solid var(--line);cursor:pointer;text-align:left}
+.wrow:last-child{border-bottom:0}
+.wrow:hover{background:var(--panel2)}
+.wrow.on{background:#1a222c}
+.wrow b{font-family:var(--mono)}
+.wrow small{display:block;color:var(--muted);font-size:12px}
+.wrow canvas{width:100%;height:26px;display:block}
+
+/* ---------- Chart ---------- */
+.chead{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 16px;padding:10px 12px;border-bottom:1px solid var(--line)}
+.chead .px{font-size:24px;font-weight:600}
+.chead .seg{margin-left:auto}
+#chart{display:block;width:100%;height:340px;cursor:crosshair}
+
+/* ---------- Tables ---------- */
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{font-weight:500;color:var(--muted);text-align:left;padding:7px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:7px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+tr:last-child td{border-bottom:0}
+td.wrap{white-space:normal;min-width:220px}
+
+/* ---------- Meters: scaled with transform, never width ---------- */
+.meter{height:6px;background:#060a0e;border:1px solid var(--line);overflow:hidden;margin:6px 0}
+.meter i{display:block;height:100%;background:var(--amber);transform-origin:left;transform:scaleX(0)}
+.meter i.g{background:var(--green)}.meter i.r{background:var(--red)}
+
+/* ---------- News ---------- */
+.news{display:grid;grid-template-columns:92px 104px 1fr;gap:10px;padding:10px 12px;border-bottom:1px solid var(--line)}
+.news:last-child{border-bottom:0}
+.news .num{color:var(--muted);font-size:13px}
+.news .kind{color:var(--amber);font-size:13px}
+.news.mini{grid-template-columns:1fr;gap:1px;padding:8px 12px;font-size:13px}
+.offer{padding:11px 12px;border-bottom:1px solid var(--line)}
+.offer:last-child{border-bottom:0}
+.offer .top{display:flex;justify-content:space-between;gap:10px;align-items:center}
+.offer p{color:var(--muted);font-size:13px;margin:3px 0 0}
+
+/* ---------- Overlays ---------- */
+#toasts{position:fixed;left:14px;bottom:14px;width:320px;max-width:calc(100vw - 28px);display:grid;gap:8px;z-index:30;pointer-events:none}
+.toast{background:#131b25;border:1px solid var(--line2);border-radius:4px;padding:10px 13px}
+.toast b{display:block}
+.toast.g{color:var(--text);border-color:var(--green)}.toast.g b{color:var(--green)}
+.toast.r{color:var(--text);border-color:var(--red)}.toast.r b{color:var(--red)}
+.toast.a{color:var(--text);border-color:var(--amber)}.toast.a b{color:var(--amber)}
+#big{position:fixed;left:0;right:0;top:32%;text-align:center;z-index:25;pointer-events:none;opacity:0}
+#big b{display:block;font:700 64px/1 var(--mono);font-variant-numeric:tabular-nums}
+#big span{font-size:18px}
+#danger{position:fixed;inset:0;z-index:20;pointer-events:none;opacity:0;border:6px solid var(--red)}
+#bits{position:fixed;inset:0;z-index:24;pointer-events:none;overflow:hidden}
+#bits i{position:absolute;left:50%;top:40%;width:9px;height:9px;opacity:0}
+#shade{position:fixed;inset:0;background:rgba(3,5,8,.82);z-index:40;display:grid;place-items:center;padding:16px;overflow:auto}
+#modal{background:var(--panel);border:1px solid var(--line2);border-radius:5px;width:480px;max-width:100%;max-height:92vh;overflow:auto}
+#modal h2{font-size:18px;padding:14px 18px;border-bottom:1px solid var(--line)}
+#modal .body{padding:16px 18px}
+#modal .acts{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;padding:12px 18px;border-top:1px solid var(--line)}
+#modal .body p+p{margin-top:10px}
+.set{display:flex;justify-content:space-between;align-items:center;gap:14px;padding:7px 0}
+.set small{display:block;color:var(--muted)}
+#fps{position:fixed;right:8px;top:70px;z-index:50;background:#000;border:1px solid var(--line2);padding:3px 8px;font:12px var(--mono);color:var(--green);pointer-events:none}
+
+/* ---------- Optional effects (Medium / High only) ---------- */
+.fx-glow .stat.net .num,.fx-glow #big b,.fx-glow .chead .px{text-shadow:0 0 14px currentColor}
+.fx-glow .btn.buy{box-shadow:0 0 14px rgba(31,224,138,.28)}
+.fx-glow .btn.sell{box-shadow:0 0 14px rgba(255,77,100,.28)}
+.fx-glow .toast,.fx-glow #modal{box-shadow:0 8px 28px rgba(0,0,0,.55)}
+.fx-blur{background:radial-gradient(900px 520px at 78% 0,#14303a,transparent),radial-gradient(800px 520px at 8% 100%,#2b2110,transparent),var(--bg)}
+/* Panels are only translucent: blurring a smooth gradient looks identical and costs a lot.
+   Real blur is kept for layers that actually cover content. */
+.fx-blur .panel,.fx-blur header,.fx-blur nav{background:rgba(13,18,24,.74)}
+.fx-blur #modal{background:var(--panel)}
+.fx-blur .toast{background:rgba(19,27,37,.7);backdrop-filter:blur(8px)}
+.fx-blur #shade{background:rgba(3,5,8,.55);backdrop-filter:blur(7px)}
+
+/* ---------- Small screens ---------- */
+@media(max-width:1180px){
+  #t-market{grid-template-columns:220px minmax(0,1fr)}
+  #ticketCol{grid-column:1/-1}
+}
+@media(max-width:900px){
+  header{flex-wrap:wrap}
+  .brand,.speeds,.stat,.tools{border-right:0}
+  .stat{flex:1;min-width:120px;padding:6px 14px}
+  .stat.net{order:-1;flex-basis:50%}
+  .brand{order:-2}
+}
+@media(max-width:720px){
+  #t-market{grid-template-columns:minmax(0,1fr)}
+  #watchCol{order:2}#ticketCol{order:1}
+  #chart{height:260px}
+  .news{grid-template-columns:1fr;gap:2px}
+  #big b{font-size:40px}
+  .tab{padding:8px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="brand"><b>Dead Cat Bounce</b><span class="num" id="clock"></span></div>
+    <div class="speeds" id="speeds" role="group" aria-label="Game speed">
+      <button class="btn sm" data-act="speed" data-v="0" title="Space bar toggles pause">Pause</button>
+      <button class="btn sm" data-act="speed" data-v="1">1x</button>
+      <button class="btn sm" data-act="speed" data-v="5">5x</button>
+      <button class="btn sm" data-act="speed" data-v="20">20x</button>
+    </div>
+    <div class="stat net"><i class="flash"></i><label>Net worth</label><span class="num" id="hNet"></span> <small class="num" id="hDay"></small></div>
+    <div class="stat"><i class="flash"></i><label>Cash wallet</label><span class="num" id="hCash"></span></div>
+    <div class="stat"><i class="flash"></i><label>Bank account</label><span class="num" id="hBank"></span></div>
+    <div class="stat"><i class="flash"></i><label>Debt</label><span class="num" id="hDebt"></span></div>
+    <div class="tools">
+      <button class="btn sm" data-act="mute" id="muteBtn">Sound on</button>
+      <button class="btn sm" data-act="settings">Settings</button>
+    </div>
+  </header>
+  <nav id="nav">
+    <button data-act="tab" data-v="market">Market &amp; F&amp;O</button>
+    <button data-act="tab" data-v="portfolio">Portfolio</button>
+    <button data-act="tab" data-v="news">News</button>
+    <button data-act="tab" data-v="bank">Bank &amp; loans</button>
+    <button data-act="tab" data-v="street">Street</button>
+    <button data-act="tab" data-v="ledger">Ledger</button>
+  </nav>
+  <div id="wire"><b id="wireKind"></b><span id="wireText"></span></div>
+  <main>
+    <section class="tab" id="t-market">
+      <div class="panel" id="watchCol"><h3>Watchlist <span class="m">today</span></h3><div id="watch"></div></div>
+      <div class="stack">
+        <div class="panel"><div class="chead" id="chead"></div><canvas id="chart"></canvas></div>
+        <div class="panel"><h3>Open positions</h3><div id="posMarket" class="scroll"></div></div>
+      </div>
+      <div class="stack" id="ticketCol">
+        <div class="panel" id="ticket"></div>
+        <div class="panel"><h3>Latest headlines</h3><div id="miniNews"></div></div>
+      </div>
+    </section>
+    <section class="tab" id="t-portfolio" hidden><div class="stack">
+      <div class="cols"><div class="panel" id="pfSummary"></div><div class="panel"><h3>Net worth history</h3><canvas id="nwChart" style="display:block;width:100%;height:210px"></canvas></div><div class="panel" id="pfTier"></div></div>
+      <div class="panel"><h3>Open positions</h3><div id="posPortfolio" class="scroll"></div></div>
+    </div></section>
+    <section class="tab" id="t-news" hidden><div class="panel"><h3>News wire</h3><div id="newsList"></div></div></section>
+    <section class="tab" id="t-bank" hidden><div class="cols"><div class="panel" id="bkTransfer"></div><div class="panel" id="bkLoan"></div><div class="panel" id="bkCredit"></div></div></section>
+    <section class="tab" id="t-street" hidden><div class="cols"><div class="stack"><div class="panel" id="stRisk"></div><div class="panel" id="stShark"></div></div><div class="panel" id="stDeals"></div><div class="panel" id="stTips"></div></div></section>
+    <section class="tab" id="t-ledger" hidden><div class="stack"><div class="cols" id="ldSummary"></div><div class="panel" id="ldTable"></div></div></section>
+  </main>
+</div>
+<div id="danger"></div><div id="bits"></div><div id="big"><b></b><span></span></div>
+<div id="toasts" role="status" aria-live="polite"></div>
+<div id="shade" hidden><div id="modal" role="dialog" aria-modal="true"></div></div>
+<div id="fps" hidden></div>
+
+<script>
+/* =====================================================================
+   ENGINE - pure game logic. No DOM access and no timers.
+   Money rules:
+     * Balances change only through credit() and debit(). Both reject NaN,
+       infinity and negative amounts; debit() also rejects overspending.
+     * credit() rounds down and debit() rounds up to the cent, so rounding
+       can never be farmed for free money.
+     * Every order has one quote function, used for both the on-screen
+       preview and the execution, so what you see is what you get.
+   ===================================================================== */
+const Engine = (() => {
+  'use strict';
+  const TPD = 240;              // ticks per game day (1 tick = 6 game minutes)
+  const CANDLE = 8;             // ticks per candle
+  const MAX_CANDLES = 180;
+  const MAX_MONEY = 1e15;       // hard ceiling, far below float precision loss
+  const STOCK_FEE = 0.001;      // 0.10% commission each way
+  const FUT_FEE = 0.0004;       // 0.04% of notional each way
+  const LIQ_AT = 0.10;          // liquidate when 10% of margin is left
+  const LOT = 100;              // shares per option contract
+  const NOISE = 0.72;           // share of listed volatility that is plain noise
+  const DEPTH = 5e6;            // order size at which the spread doubles
+  const GRACE_DAYS = 3;         // no random cash loss for this long after one
+  const DEBT_CAP = 4;           // a debt never exceeds 4x its principal
+
+  const SECTORS = ['Tech','Energy','Pharma','Defense','Consumer'];
+  // ticker, name, sector, start price, daily volatility, half-spread
+  const CO = [
+    ['NOVA','NovaByte Systems',0,184,.040,.0004],
+    ['QBIT','Qubitron Labs',0,62,.054,.0008],
+    ['VLTX','Voltaxis Power',1,48,.038,.0007],
+    ['PTRM','Petromare Drilling',1,96,.031,.0005],
+    ['HELX','Helixor Pharma',2,128,.044,.0006],
+    ['CURV','CuraVantis Bio',2,34,.052,.0010],
+    ['IRNC','Ironclave Dynamics',3,212,.027,.0004],
+    ['SKYW','Skywarden Aero',3,77,.036,.0007],
+    ['MNCH','Munchwell Foods',4,56,.022,.0005],
+    ['GLMT','Glowmart Retail',4,23,.034,.0009],
+  ].map(([tk,name,sec,p0,vol,hs]) => ({tk,name,sec,p0,vol,hs}));
+
+  // Tiers unlock on the best net worth reached. Debt is subtracted from net
+  // worth, so borrowing can never unlock one.
+  const TIERS = [
+    {n:'Street Rat', at:0,    lev:5,  fee:.010,apy:.0002,loan:8e3,  shark:1e3,  scale:1,   life:'Sofa bed, borrowed laptop'},
+    {n:'Hustler',    at:25e3, lev:10, fee:.008,apy:.0003,loan:25e3, shark:3e3,  scale:3,   life:'Studio flat above a takeaway'},
+    {n:'Day Trader', at:1e5,  lev:20, fee:.006,apy:.0004,loan:8e4,  shark:1e4,  scale:10,  life:'City apartment, six monitors'},
+    {n:'Shark',      at:5e5,  lev:20, fee:.004,apy:.0005,loan:3e5,  shark:4e4,  scale:40,  life:'Penthouse and high-roller tables'},
+    {n:'Whale',      at:25e5, lev:50, fee:.002,apy:.0006,loan:12e5, shark:15e4, scale:150, life:'Private jet, private banker'},
+    {n:'Tycoon',     at:1e7,  lev:50, fee:.001,apy:.0007,loan:5e6,  shark:5e5,  scale:500, life:'Your own island and a news network'},
+  ];
+  const LEVS = [5,10,20,50];
+  const MILESTONES = [25e3,5e4,1e5,25e4,5e5,1e6,25e5,5e6,1e7,5e7,1e8,1e9];
+
+  /* ---------- Helpers ---------- */
+  let rng = Math.random, S = null, listeners = [];
+  const rand = (a,b) => a + (b-a)*rng();
+  const pick = a => a[Math.floor(rng()*a.length)];
+  const clamp = (v,a,b) => Math.min(b, Math.max(a, v));
+  const fin = Number.isFinite;
+  const gauss = () => Math.sqrt(-2*Math.log(1-rng())) * Math.cos(2*Math.PI*rng());
+  const emit = (type, d={}) => listeners.forEach(f => f(type, d));
+  const day = () => Math.floor(S.tick/TPD);
+  const price = i => S.a[i].p;
+  const bad = err => ({ok:false, err});
+  const usd = v => '$' + Math.round(v).toLocaleString('en-US');
+
+  /* ---------- Money: the only two functions that touch balances ---------- */
+  function credit(acct, amt){
+    if (!fin(amt) || amt < 0) return false;
+    S[acct] = Math.min(MAX_MONEY, Math.round(S[acct]*100 + Math.floor(amt*100 + 1e-6))/100);
+    return true;
+  }
+  function debit(acct, amt){
+    if (!fin(amt) || amt < 0 || amt > S[acct] + 1e-6) return false;
+    S[acct] = Math.max(0, Math.round(S[acct]*100 - Math.ceil(amt*100 - 1e-6))/100);
+    return true;
+  }
+  function log(cat, text, amt=null){
+    S.ledger.unshift({t:S.tick, cat, text, amt});
+    if (S.ledger.length > 300) S.ledger.length = 300;
+  }
+
+  /* ---------- New game ---------- */
+  function fresh(){
+    return {
+      v:1, tick:0, cash:2000, bank:8000, regime:1, uid:1,
+      a: CO.map(c => ({p:c.p0, f:Math.log(c.p0), vm:1, open:c.p0, c:[]})),
+      stocks:[], futs:[], opts:[], events:[], news:[],
+      loan:null, shark:null, credit:650, noLoanUntil:0, lastBust:-999, autopay:true,
+      heat:0, graceUntil:0, jobAt:0, offers:[], deals:[], tipAt:[0,0,0], tips:[],
+      peak:10000, ms:0, wiped:false, dayNet:10000, nw:[10000], nwStep:60,
+      ledger:[], stats:{real:0,wins:0,losses:0,liqs:0,fees:0,interest:0,best:[],worst:[],liqList:[],comebacks:[]},
+    };
+  }
+  function newGame(){
+    S = fresh();
+    warmUp();
+    makeOffers();
+    pushNews('Welcome', 'Markets are open. You have $10,000 and no safety net.', []);
+    return S;
+  }
+  // Give charts some history without advancing the clock.
+  function warmUp(){
+    for (let k=0;k<CANDLE*120;k++) stepPrices(k);
+    S.a.forEach(a => { a.open = a.p; a.vm = 1; });
+    S.regime = 1;
+  }
+
+  /* ---------- Prices ----------
+     p is the traded price and f the log of "fair value". Random noise moves both
+     together, so plain noise is never predictable. News moves f; p jumps part (or
+     too much) of the way, then drifts to f over about a quarter of a day. */
+  function stepPrices(k){
+    const zm = gauss(), zs = SECTORS.map(gauss);
+    for (let i=0;i<CO.length;i++){
+      const a = S.a[i], c = CO[i];
+      const sig = NOISE * c.vol * a.vm * S.regime / Math.sqrt(TPD);
+      const noise = sig*(.45*zm + .35*zs[c.sec] + .82*gauss()) - sig*sig/2;
+      const base = Math.log(c.p0), x0 = Math.log(a.p);
+      const pull = (base - a.f) / (90*TPD);       // very weak long-run anchor
+      const x = x0 + noise + (a.f - x0)/60 + pull;
+      a.f = clamp(a.f + noise + pull, base-3.5, base+3.5);
+      a.p = Math.exp(clamp(x, base-3.7, base+3.7));
+      a.vm += (1-a.vm)/TPD;
+      const last = a.c[a.c.length-1];
+      if (k % CANDLE === 0 || !last){
+        a.c.push([a.p,a.p,a.p,a.p]);              // open, high, low, close
+        if (a.c.length > MAX_CANDLES) a.c.shift();
+      } else {
+        if (a.p > last[1]) last[1] = a.p;
+        if (a.p < last[2]) last[2] = a.p;
+        last[3] = a.p;
+      }
+    }
+    S.regime += (1-S.regime)/(3*TPD);
+  }
+  function shock(i, impact, vol){
+    const a = S.a[i], base = Math.log(CO[i].p0);
+    a.f = clamp(a.f + impact, base-3.5, base+3.5);
+    a.p = Math.exp(clamp(Math.log(a.p) + impact*rand(.55,1.3), base-3.7, base+3.7));
+    a.vm = Math.min(3, a.vm + vol);
+    const last = a.c[a.c.length-1];
+    if (last){ last[1]=Math.max(last[1],a.p); last[2]=Math.min(last[2],a.p); last[3]=a.p; }
+  }
+
+  /* ---------- News ---------- */
+  const TXT = {
+    up:[
+      '{N} lands a record multi-year contract',
+      '{N} unveils a breakthrough product and pre-orders crash its site',
+      '{N} announces a surprise share buyback',
+      'Takeover interest in {N} confirmed by the board',
+      '{N} raises full-year guidance well above forecasts',
+      'Activist fund takes a big stake in {N}'],
+    down:[
+      '{N} CEO resigns amid an expenses scandal',
+      '{N} hit by a massive data breach',
+      'Whistleblower accuses {N} of cooking its books',
+      '{N} recalls its flagship product after failures',
+      '{N} loses its largest customer overnight',
+      '{N} CFO arrested at airport, trading desks stunned'],
+    eUp:['{N} earnings smash expectations','{N} posts its best quarter ever'],
+    eDown:['{N} misses earnings badly and margins shrink','{N} posts a shock quarterly loss'],
+    rUp:['Viral post claims {N} is about to be bought out','Forum users pile into {N}: "to the moon"'],
+    rDown:['Viral video claims {N} is hiding huge losses','Unverified leak says {N} is under investigation'],
+    hUp:['Analyst note: "something is brewing" at {N}, large call buying seen','Desk chatter: quiet accumulation in {T}','{N} executives reported cancelling holidays, desks read it as bullish'],
+    hDown:['Desk chatter: insiders at {N} have been selling','Analyst quietly drops {T} from the top picks list','Unusual put buying spotted in {T}'],
+  };
+  const SEC_TXT = [
+    [['Government announces huge computing subsidies','Regulators drop their big tech probe'],['Lawmakers pass strict data privacy law','Chip export ban announced']],
+    [['Oil supply cut sends energy prices soaring','Grid upgrade bill passes with record funding'],['Windfall tax on energy companies approved','Energy demand forecasts slashed']],
+    [['Health agency fast-tracks drug approvals','National health budget doubled'],['Government caps drug prices','Safety review halts several drug trials']],
+    [['Defense budget raised sharply','Allies sign a joint weapons programme'],['Peace accord signed and arms orders cut','Defense procurement frozen by audit']],
+    [['Consumer confidence hits a ten-year high','Stimulus cheques to land this week'],['Household spending falls off a cliff','New sales tax hits retailers']],
+  ];
+  const fill = (s,i) => s.replace('{N}',CO[i].name).replace('{T}',CO[i].tk);
+
+  // tags: [[assetIndex, direction]] with direction 1, -1 or 0 (unclear)
+  function pushNews(kind, text, tags){
+    const n = {id:S.uid++, t:S.tick, kind, text, tags};
+    S.news.unshift(n);
+    if (S.news.length > 80) S.news.length = 80;
+    emit('news', n);
+  }
+  function companyEvent(i, dir, size){
+    return {kind:'Company', text:fill(pick(dir>0?TXT.up:TXT.down),i), hits:[[i,dir*size,.6]], reg:0};
+  }
+  function sectorEvent(sec, dir){
+    const hits = [];
+    CO.forEach((c,i) => { if (c.sec===sec) hits.push([i, dir*rand(.03,.08), .4]); });
+    return {kind:'Regulation', text:pick(SEC_TXT[sec][dir>0?0:1]), hits, reg:0};
+  }
+  function globalEvent(){
+    const r = rng();
+    const by = m => CO.map((c,i) => [i, m[c.sec]*rand(.6,1.3), .5]);
+    if (r < .22) return {kind:'War', text:pick(['Border conflict erupts and markets reel','Naval blockade declared on a key trade route']), hits:by([-.04,.06,-.01,.10,-.05]), reg:.35};
+    if (r < .42) return {kind:'Pandemic', text:pick(['Fast-spreading virus declared a global emergency','New outbreak shuts down major cities']), hits:by([.02,-.08,.11,-.02,-.08]), reg:.4};
+    const d = rng() < .5 ? 1 : -1;
+    return {kind:'Economy', text: d>0
+      ? pick(['Central bank surprises with a rate cut','Inflation cools faster than expected'])
+      : pick(['Central bank hikes rates in emergency meeting','Inflation surges and recession fears grow']),
+      hits:by([.04*d,.03*d,.025*d,.015*d,.035*d]), reg:.15};
+  }
+  function schedule(ev, days){ S.events.push({tip:0, ...ev, at:S.tick + Math.max(1,Math.round(days*TPD))}); }
+  function fire(ev){
+    ev.hits.forEach(h => shock(h[0],h[1],h[2]));
+    S.regime = Math.min(2.2, S.regime + ev.reg);
+    if (ev.text) pushNews(ev.kind, ev.text, ev.hits.map(h => [h[0], Math.sign(h[1])]).slice(0,10));
+    if (ev.tip){
+      const tip = S.tips.find(t => t.id === ev.tip);
+      if (tip && !tip.done){
+        const hit = ev.hits[0];
+        tip.done = !hit ? 'dud' : Math.sign(hit[1])===tip.dir ? 'true' : 'trap';
+        emit('tip', tip);
+      }
+    }
+  }
+  function randomNews(){
+    const r = rng(), i = Math.floor(rng()*CO.length), dir = rng()<.5 ? 1 : -1;
+    if (r < .27){                                  // chatter that leads nowhere
+      pushNews('Chatter', fill(pick(dir>0?TXT.hUp:TXT.hDown),i), [[i,0]]);
+      return;
+    }
+    if (r < .41){                                  // rumor: half are later debunked
+      const size = rand(.03,.09);
+      fire({kind:'Rumor', text:fill(pick(dir>0?TXT.rUp:TXT.rDown),i)+' (unconfirmed)', hits:[[i,dir*size,.7]], reg:0});
+      if (rng() < .5) schedule({kind:'Debunked', text:CO[i].name+' denies the rumor, traders unwind the move', hits:[[i,-dir*size,.3]], reg:0}, rand(.25,1.2));
+      return;
+    }
+    const ev = r < .78 ? companyEvent(i,dir,rand(.03,.11)) : r < .92 ? sectorEvent(CO[i].sec,dir) : globalEvent();
+    if (rng() < .25){                              // foreshadow the real thing (right 3 times in 4)
+      const h = ev.hits[Math.floor(rng()*ev.hits.length)];
+      pushNews('Chatter', fill(pick((h[1]>0)===(rng()<.75)?TXT.hUp:TXT.hDown),h[0]), [[h[0],0]]);
+      schedule(ev, rand(.2,.8));
+    } else fire(ev);
+  }
+  function earningsCalendar(){
+    CO.forEach((c,i) => {
+      if ((day()+i*3) % 15 !== 0) return;
+      const dir = rng()<.5 ? 1 : -1;
+      pushNews('Calendar', c.name+' reports earnings in about a day. Expect a move.', [[i,0]]);
+      S.a[i].vm = Math.min(3, S.a[i].vm + .3);
+      schedule({kind:'Earnings', text:fill(pick(dir>0?TXT.eUp:TXT.eDown),i), hits:[[i,dir*rand(.04,.12),.6]], reg:0}, rand(.8,1.2));
+    });
+  }
+
+  /* ---------- Spread: widens with your total size in one name ---------- */
+  function exposure(i){
+    let n = 0;
+    S.stocks.forEach(s => { if (s.i===i) n += s.qty*price(i); });
+    S.futs.forEach(f => { if (f.i===i) n += f.qty*price(i); });
+    S.opts.forEach(o => { if (o.i===i) n += o.qty*LOT*price(i); });
+    return n;
+  }
+  const halfSpread = (i, notional) => Math.min(.02, CO[i].hs*(1 + notional/DEPTH));
+
+  /* ---------- Closing a trade: stats, ledger, events ---------- */
+  function booked(kind, i, label, pnl, basis, reason){
+    const st = S.stats, before = Math.max(1, netWorth() - pnl);
+    const rec = {t:S.tick, tk:CO[i].tk, label, pnl, pct: basis>0 ? pnl/basis : 0, reason};
+    st.real += pnl;
+    if (pnl >= 0) st.wins++; else st.losses++;
+    if (pnl > 0){ st.best.push(rec); st.best.sort((a,b)=>b.pnl-a.pnl); st.best.length = Math.min(5, st.best.length); }
+    if (pnl < 0){ st.worst.push(rec); st.worst.sort((a,b)=>a.pnl-b.pnl); st.worst.length = Math.min(5, st.worst.length); }
+    if (reason === 'liquidated'){
+      st.liqs++; st.liqList.push(rec); st.liqList.sort((a,b)=>a.pnl-b.pnl); st.liqList.length = Math.min(5, st.liqList.length);
+    }
+    log('Trade', `${CO[i].tk} ${label} ${reason}`, pnl);
+    emit('trade', {...rec, kind, big: Math.abs(pnl) >= .2*before && Math.abs(pnl) >= 200});
+  }
+
+  /* ---------- Stocks ---------- */
+  function stockQuote(i, side, qty, stopPct=0){
+    qty = Math.floor(qty);
+    if (!CO[i]) return bad('Pick a company');
+    const p = price(i), held = S.stocks.find(s => s.i===i), have = held ? held.qty : 0;
+    if (!fin(qty) || qty < 1) return bad('Enter a number of shares');
+    const hs = halfSpread(i, side==='buy' ? exposure(i)+qty*p : have*p);
+    const px = side==='buy' ? p*(1+hs) : p*(1-hs);
+    const gross = px*qty, fee = gross*STOCK_FEE;
+    const q = {ok:true, qty, px, fee, gross, total: side==='buy' ? gross+fee : gross-fee, have, stop:0};
+    if (side==='buy'){
+      const cost = (held ? held.cost : 0) + q.total;
+      q.avg = cost/(have+qty);
+      if (stopPct){
+        if (!fin(stopPct) || stopPct < .5 || stopPct > 90) return {...q, ...bad('Stop-loss must be 0.5% to 90%')};
+        q.stop = q.avg*(1-stopPct/100);
+        if (p*(1-hs) <= q.stop) return {...q, ...bad('That stop would trigger immediately')};
+      }
+      if (q.total > S.bank) return {...q, ...bad('Not enough in your bank account')};
+    } else {
+      if (qty > have) return {...q, ...bad(`You own ${have} shares`)};
+      q.pnl = q.total - held.cost*qty/have;
+    }
+    return q;
+  }
+  function buyStock(i, qty, stopPct){
+    const q = stockQuote(i,'buy',qty,stopPct);
+    if (!q.ok || !debit('bank', q.total)) return q.ok ? bad('Not enough in your bank account') : q;
+    S.stats.fees += q.fee;
+    let h = S.stocks.find(s => s.i===i);
+    if (!h){ h = {id:S.uid++, i, qty:0, cost:0, stop:0}; S.stocks.push(h); }
+    h.qty += q.qty; h.cost += q.total;
+    if (q.stop) h.stop = q.stop;
+    log('Trade', `${CO[i].tk} bought ${q.qty} shares at $${q.px.toFixed(2)}`, -q.total);
+    emit('open', {});
+    return q;
+  }
+  function sellStock(i, qty, reason='sold'){
+    const q = stockQuote(i,'sell',qty);
+    if (!q.ok) return q;
+    const h = S.stocks.find(s => s.i===i), basis = h.cost*q.qty/h.qty;
+    credit('bank', q.total);
+    S.stats.fees += q.fee;
+    h.qty -= q.qty; h.cost -= basis;
+    if (h.qty <= 0) S.stocks = S.stocks.filter(s => s !== h);
+    booked('stock', i, `${q.qty} shares`, q.total-basis, basis, reason);
+    return q;
+  }
+  const stockValue = s => s.qty*price(s.i)*(1-halfSpread(s.i, s.qty*price(s.i)))*(1-STOCK_FEE);
+
+  /* ---------- Futures (isolated margin) ----------
+     notional = margin x leverage, qty = notional / entry
+     P&L      = qty x (exit - entry) x direction
+     Liquidated once margin + P&L <= 10% of margin; that remainder is the
+     liquidation fee. The most you can lose is the margin you put in. */
+  function futQuote(i, dir, lev, margin, stopPct=0){
+    if (!CO[i] || (dir!==1 && dir!==-1)) return bad('Pick a side');
+    if (!LEVS.includes(lev)) return bad('Pick a leverage');
+    if (lev > tier().lev) return bad(`${lev}x is locked at your tier`);
+    if (!fin(margin) || margin < 10) return bad('Enter at least $10 margin');
+    margin = Math.floor(margin*100)/100;
+    const notional = margin*lev, hs = halfSpread(i, exposure(i)+notional);
+    const entry = price(i)*(1+dir*hs), qty = notional/entry, fee = notional*FUT_FEE;
+    const q = {ok:true, i, dir, lev, margin, notional, hs, entry, qty, fee, total:margin+fee, stop:0};
+    q.liq = liqPrice(q);
+    if (-futPnl(q) > margin*.5) return {...q, ...bad('Too large for this leverage: the spread alone would eat half your margin')};
+    if (stopPct){
+      if (!fin(stopPct) || stopPct < .1 || stopPct > 90) return {...q, ...bad('Stop-loss must be 0.1% to 90%')};
+      q.stop = entry*(1-dir*stopPct/100);
+      if (dir*(futExit(q)-q.stop) <= 0) return {...q, ...bad('That stop would trigger immediately')};
+    }
+    if (q.total > S.bank) return {...q, ...bad('Not enough in your bank account')};
+    if (S.futs.length >= 12) return {...q, ...bad('Close a futures position first (12 max)')};
+    return q;
+  }
+  const futExit = f => price(f.i)*(1-f.dir*f.hs);
+  const futPnl = f => f.qty*f.dir*(futExit(f)-f.entry);
+  const futEquity = f => Math.max(0, f.margin+futPnl(f));
+  // Market price at which the position is liquidated (0 = unreachable).
+  const liqPrice = f => Math.max(0, (f.entry - f.dir*(1-LIQ_AT)*f.margin/f.qty) / (1-f.dir*f.hs));
+  const futName = f => `${f.lev}x ${f.dir>0?'long':'short'}`;
+  function openFut(i, dir, lev, margin, stopPct){
+    const q = futQuote(i,dir,lev,margin,stopPct);
+    if (!q.ok) return q;
+    if (!debit('bank', q.total)) return bad('Not enough in your bank account');
+    S.stats.fees += q.fee;
+    S.futs.push({id:S.uid++, i, dir, lev, margin:q.margin, qty:q.qty, entry:q.entry, hs:q.hs, stop:q.stop, fee:q.fee});
+    log('Trade', `${CO[i].tk} opened ${futName(q)} at $${q.entry.toFixed(2)}`, -q.total);
+    emit('open', {});
+    return q;
+  }
+  function closeFut(id, reason='closed'){
+    const f = S.futs.find(x => x.id===id);
+    if (!f) return bad('Position already closed');
+    S.futs = S.futs.filter(x => x !== f);
+    let back = 0;
+    if (reason !== 'liquidated'){
+      const fee = Math.min(futEquity(f), f.qty*futExit(f)*FUT_FEE);
+      back = futEquity(f) - fee;
+      S.stats.fees += fee;
+    }
+    credit('bank', back);
+    booked('future', f.i, futName(f), back-f.margin-f.fee, f.margin+f.fee, reason);
+    return {ok:true, back};
+  }
+  // Emergency margin. It can come from the street wallet, at a 2% courier fee.
+  function topUp(id, acct){
+    const f = S.futs.find(x => x.id===id);
+    if (!f) return bad('Position already closed');
+    const amt = Math.ceil(f.margin*50)/100, total = acct==='cash' ? amt*1.02 : amt;
+    if (!debit(acct, total)) return bad(`You need ${usd(total)} in your ${acct==='cash'?'cash wallet':'bank account'}`);
+    f.margin += amt;
+    if (acct==='cash') f.fee += total-amt;
+    log('Trade', `${CO[f.i].tk} margin bailout`, -total);
+    emit('open', {});
+    return {ok:true, amt};
+  }
+
+  /* ---------- Options (Black-Scholes, zero interest, buy only) ---------- */
+  function cdf(x){                                 // standard normal CDF
+    const t = 1/(1+.2316419*Math.abs(x));
+    const d = .3989422804*Math.exp(-x*x/2);
+    const p = d*t*(.31938153+t*(-.356563782+t*(1.781477937+t*(-1.821255978+t*1.330274429))));
+    return x > 0 ? 1-p : p;
+  }
+  const intrinsic = (type,s,k) => Math.max(0, type==='call' ? s-k : k-s);
+  function bs(type, s, k, days, vol){
+    const v = vol*Math.sqrt(Math.max(0,days));
+    if (!(v > 1e-9)) return intrinsic(type,s,k);
+    const d1 = Math.log(s/k)/v + v/2, d2 = d1 - v;
+    const c = s*cdf(d1) - k*cdf(d2);
+    return Math.max(intrinsic(type,s,k), type==='call' ? c : c - s + k);
+  }
+  // Implied daily volatility: current volatility plus a premium for news risk.
+  const IV_K = 1.22;            // tuned so buying options at random loses slightly
+  const iv = i => CO[i].vol*(.4+.6*S.a[i].vm)*(.5+.5*S.regime)*IV_K;
+  const optDays = o => Math.max(0,(o.exp-S.tick)/TPD);
+  const optTheo = o => bs(o.type, price(o.i), o.k, optDays(o), iv(o.i));
+  const optBid = o => Math.max(0, optTheo(o)*(1-o.hs)-.01);
+  const optValue = o => optBid(o)*LOT*o.qty;
+  function strikes(i){
+    const p = price(i), raw = p*.03;
+    const step = [.25,.5,1,2,2.5,5,10,20,25,50,100,250,500,1000].find(s => s>=raw) || 2000;
+    const atm = Math.max(3, Math.round(p/step))*step;
+    return [-2,-1,0,1,2].map(n => atm+n*step);
+  }
+  function optQuote(i, type, k, days, qty){
+    qty = Math.floor(qty);
+    if (!CO[i] || !['call','put'].includes(type) || ![1,3,7].includes(days)) return bad('Pick an option');
+    const s = price(i);
+    if (!fin(k) || k < s*.6 || k > s*1.6) return bad('That strike is too far from the price now');
+    const n = fin(qty) && qty>0 ? qty : 1;
+    const hs = Math.min(.2, .025*(1+(exposure(i)+n*LOT*s)/DEPTH));
+    const ask = bs(type,s,k,days,iv(i))*(1+hs)+.01, intr = intrinsic(type,s,k);
+    const q = {ok:true, i, type, k, days, qty:n, hs, ask, intr, time:ask-intr, iv:iv(i), total:ask*LOT*n,
+      be: type==='call' ? k+ask : k-ask};
+    q.need = q.be/s-1;
+    if (!fin(qty) || qty < 1) return {...q, ...bad('Enter a number of contracts')};
+    if (q.total > S.bank) return {...q, ...bad('Not enough in your bank account')};
+    if (S.opts.length >= 20) return {...q, ...bad('Close an option first (20 max)')};
+    return q;
+  }
+  const optName = o => `$${+o.k.toFixed(2)} ${o.type} x${o.qty}`;
+  function buyOpt(i, type, k, days, qty){
+    const q = optQuote(i,type,k,days,qty);
+    if (!q.ok) return q;
+    if (!debit('bank', q.total)) return bad('Not enough in your bank account');
+    const o = {id:S.uid++, i, type, k, qty:q.qty, hs:q.hs, cost:q.total, exp:S.tick+days*TPD};
+    S.opts.push(o);
+    log('Trade', `${CO[i].tk} bought ${optName(o)}`, -q.total);
+    emit('open', {});
+    return q;
+  }
+  function closeOpt(id, reason='sold'){
+    const o = S.opts.find(x => x.id===id);
+    if (!o) return bad('Option already closed');
+    const back = reason==='expired' ? intrinsic(o.type,price(o.i),o.k)*LOT*o.qty : optValue(o);
+    S.opts = S.opts.filter(x => x !== o);
+    credit('bank', back);
+    booked('option', o.i, optName(o), back-o.cost, o.cost, reason);
+    return {ok:true, back};
+  }
+
+  /* ---------- Stop-loss on an open position (price 0 removes it) ---------- */
+  function setStop(kind, id, px){
+    const pos = (kind==='s' ? S.stocks : S.futs).find(x => x.id===id);
+    if (!pos) return bad('Position already closed');
+    if (!px){ pos.stop = 0; return {ok:true}; }
+    const dir = kind==='s' ? 1 : pos.dir;
+    const now = kind==='s' ? price(pos.i)*(1-halfSpread(pos.i,pos.qty*price(pos.i))) : futExit(pos);
+    if (!fin(px) || px <= 0) return bad('Enter a price');
+    if (dir*(now-px) <= 0) return bad(`Stop must be ${dir>0?'below':'above'} $${now.toFixed(2)}`);
+    pos.stop = px;
+    return {ok:true};
+  }
+
+  /* ---------- Net worth and tiers ---------- */
+  const sum = (a,f) => a.reduce((t,x) => t+f(x), 0);
+  const debt = () => (S.loan ? S.loan.bal : 0) + (S.shark ? S.shark.bal : 0);
+  function totals(){
+    const t = {stocks:sum(S.stocks,stockValue), futs:sum(S.futs,futEquity), opts:sum(S.opts,optValue), deals:sum(S.deals,d=>d.stake)};
+    t.assets = S.cash+S.bank+t.stocks+t.futs+t.opts+t.deals;
+    t.debt = debt(); t.net = t.assets-t.debt;
+    t.unreal = sum(S.stocks,s=>stockValue(s)-s.cost)+sum(S.futs,f=>futEquity(f)-f.margin-f.fee)+sum(S.opts,o=>optValue(o)-o.cost);
+    return t;
+  }
+  const netWorth = () => totals().net;
+  function tierIdx(){ let k = 0; TIERS.forEach((t,i) => { if (S.peak >= t.at) k = i; }); return k; }
+  const tier = () => TIERS[tierIdx()];
+
+  /* ---------- Bank ---------- */
+  function transferQuote(amt){
+    if (!fin(amt) || amt < 5) return bad('Enter at least $5');
+    const fee = Math.max(.5, Math.ceil(amt*tier().fee*100)/100);
+    return {ok:true, amt, fee, gets:amt-fee};
+  }
+  function transfer(from, amt){
+    amt = Math.floor(amt*100)/100;
+    const q = transferQuote(amt), to = from==='cash' ? 'bank' : 'cash';
+    if (!q.ok) return q;
+    if (!debit(from, amt)) return bad(`Not enough in your ${from==='cash'?'cash wallet':'bank account'}`);
+    credit(to, q.gets);
+    S.stats.fees += q.fee;
+    log('Bank', from==='cash' ? `Deposited ${usd(amt)} (fee $${q.fee.toFixed(2)})` : `Withdrew ${usd(amt)} (fee $${q.fee.toFixed(2)})`, -q.fee);
+    return q;
+  }
+
+  /* Bank loan: 20 days, four payments, interest compounds daily.
+     payment = P x r5 / (1 - (1+r5)^-4)   where r5 = (1+daily)^5 - 1 */
+  const TERM = 20, GAP = 5;
+  const loanRate = () => .006 + (850-S.credit)/550*.019;
+  const loanMax = () => S.credit < 420 ? 0 : Math.floor(tier().loan*(.4+.6*(S.credit-300)/550)/100)*100;
+  function installment(p, r){ const r5 = Math.pow(1+r,GAP)-1; return p*r5/(1-Math.pow(1+r5,-TERM/GAP)); }
+  function loanQuote(amt){
+    if (S.loan) return bad('Repay your current loan first');
+    if (day() < S.noLoanUntil) return bad(`The bank will not lend to you for ${S.noLoanUntil-day()} more days`);
+    if (!loanMax()) return bad('Credit score too low. The bank says no.');
+    if (!fin(amt) || amt < 100) return bad('Enter at least $100');
+    if (amt > loanMax()) return bad(`Your limit is ${usd(loanMax())}`);
+    const rate = loanRate(), pay = installment(amt,rate);
+    return {ok:true, amt, rate, pay, total:pay*TERM/GAP};
+  }
+  function takeLoan(amt){
+    amt = Math.floor(amt);
+    const q = loanQuote(amt);
+    if (!q.ok) return q;
+    S.loan = {principal:amt, bal:amt, rate:q.rate, inst:q.pay, paid:0, total:0, start:day(), due:day()+GAP, missed:0, def:false, nw:netWorth()};
+    credit('bank', amt);
+    log('Bank', `Bank loan at ${(q.rate*100).toFixed(2)}% a day`, amt);
+    return q;
+  }
+  const loanFinal = l => l.due >= l.start+TERM;
+  const loanDue = l => l.def || loanFinal(l) ? l.bal : Math.min(l.bal, Math.max(0, l.inst-l.paid));
+  function applyLoan(amt){                          // the money has already been taken
+    const l = S.loan;
+    l.bal = Math.max(0, l.bal-amt); l.paid += amt; l.total += amt;
+    if (l.bal < .01) finishDebt('loan');
+  }
+  function payLoan(amt, acct='bank'){
+    if (!S.loan) return bad('No bank loan');
+    if (!fin(amt) || amt <= 0) return bad('Enter an amount');
+    amt = Math.min(Math.ceil(S.loan.bal*100)/100, Math.floor(amt*100)/100);
+    if (!debit(acct, amt)) return bad(`Not enough in your ${acct==='cash'?'cash wallet':'bank account'}`);
+    log('Bank', 'Loan payment', -amt);
+    applyLoan(amt);
+    return {ok:true, amt};
+  }
+  function finishDebt(which){
+    const l = S[which], days = day()-l.start;
+    S[which] = null;
+    if (which==='loan' && days >= GAP) S.credit = clamp(S.credit+30,300,850);
+    const rec = {t:S.tick, who:which==='loan'?'Bank':'Loan shark', principal:l.principal, paid:l.total, days, from:l.nw, to:netWorth()};
+    S.stats.interest += Math.max(0, l.total-l.principal);
+    S.stats.comebacks.unshift(rec);
+    if (S.stats.comebacks.length > 10) S.stats.comebacks.length = 10;
+    log(which==='loan'?'Bank':'Street', `${rec.who} debt cleared after ${days} days`);
+    emit('debtfree', rec);
+  }
+  function loanDay(){
+    const l = S.loan;
+    if (!l) return;
+    l.bal = Math.min(l.principal*DEBT_CAP, l.bal*(1+l.rate));
+    if (day() < l.due) return;
+    if (l.def){                                    // in default: wages garnished
+      const take = Math.floor(Math.min(l.bal, S.bank*.5)*100)/100;
+      l.due += GAP;
+      if (take > 0 && debit('bank', take)){
+        log('Bank', 'Bank garnished your account', -take);
+        emit('warn', {title:'Account garnished', text:`${usd(take)} taken towards your defaulted loan.`});
+        applyLoan(take);
+      }
+      return;
+    }
+    const need = Math.ceil(loanDue(l)*100)/100;
+    if (need > 0 && S.autopay && debit('bank', need)){ log('Bank','Automatic loan payment',-need); applyLoan(need); if (!S.loan) return; }
+    if (loanDue(l) < .01){
+      l.paid = Math.max(0, l.paid-l.inst); l.missed = 0; l.due += GAP;
+      S.credit = clamp(S.credit+12,300,850);
+      emit('info', {title:'Loan payment made', text:'Your credit score improved.'});
+      return;
+    }
+    l.missed++; l.due += GAP;
+    l.bal = Math.min(l.principal*DEBT_CAP, l.bal + l.inst*.05);
+    l.rate = Math.min(.04, l.rate*1.25);
+    S.credit = clamp(S.credit-60,300,850);
+    log('Bank', 'Missed loan payment');
+    if (l.missed >= 2) seize();
+    else emit('warn', {title:'Loan payment missed', text:'Late fee added, rate raised, credit score cut. Miss the next one and the bank seizes your assets.'});
+  }
+  // The bank empties the account, then sells positions until the debt is covered.
+  function seize(){
+    const start = S.loan.bal;
+    const grab = () => {
+      if (!S.loan) return false;
+      const t = Math.min(Math.ceil(S.loan.bal*100)/100, S.bank);
+      if (t > 0 && debit('bank', t)) applyLoan(t);
+      return !!S.loan;
+    };
+    let more = grab();
+    for (const s of [...S.stocks]) if (more){ sellStock(s.i, s.qty, 'seized'); more = grab(); }
+    for (const o of [...S.opts]) if (more){ closeOpt(o.id, 'seized'); more = grab(); }
+    for (const f of [...S.futs]) if (more){ closeFut(f.id, 'seized'); more = grab(); }
+    const taken = start - (S.loan ? S.loan.bal : 0);
+    if (S.loan){ S.loan.def = true; S.credit = clamp(S.credit-120,300,850); }
+    log('Bank', 'Assets seized by the bank', -taken);
+    emit('seized', {text:`The bank took ${usd(taken)}. ${S.loan ? 'It was not enough: the loan is in default and your account will be garnished every 5 days.' : 'Your loan is settled.'}`});
+  }
+  function bankrupt(){
+    if (netWorth() >= 0) return bad('You can only file when your net worth is below zero');
+    if (day()-S.lastBust < 30) return bad(`You can file again in ${30-(day()-S.lastBust)} days`);
+    Object.assign(S, {stocks:[],futs:[],opts:[],deals:[],loan:null,shark:null,cash:500,bank:0,credit:300,noLoanUntil:day()+15,lastBust:day(),peak:500,heat:0,ms:0,wiped:false});
+    log('Bank', 'Filed for bankruptcy. Everything gone, $500 left.');
+    emit('warn', {title:'Bankruptcy filed', text:'Debts wiped, assets gone, tier reset. You have $500 in cash.'});
+    return {ok:true};
+  }
+
+  /* ---------- Street ---------- */
+  const inGrace = () => S.tick < S.graceUntil;
+  // Chance per day of losing cash. The first $1,000 is always safe.
+  const riskPerDay = () => inGrace() || S.cash <= 1000 ? 0 : Math.min(.5, .06*Math.log2(S.cash/1000) + S.heat/100*.15);
+  function streetRisk(){                            // checked four times a day
+    if (rng() >= riskPerDay()/4) return;
+    const police = rng() < .12 + S.heat/150;
+    const loss = Math.floor(S.cash*rand(.25,.55));
+    const [title,text] = police
+      ? ['Police seizure','Officers searched you and kept the cash as "evidence".']
+      : pick([['Mugged','Two guys and a very convincing argument.'],['Apartment robbed','Someone found the shoebox.'],['Pickpocketed','You felt nothing until the bill arrived.']]);
+    if (!debit('cash', loss)) return;
+    S.graceUntil = S.tick + GRACE_DAYS*TPD;
+    log('Street', title, -loss);
+    emit('robbed', {title, text:`${text} You lost ${usd(loss)}. The street leaves you alone for ${GRACE_DAYS} days.`});
+  }
+  // name, description, win chance, payout multiple, days, heat, high-roller?
+  const DEALS = [
+    ['Sneaker flip','Limited pairs, questionable receipts.',.78,1.27,.5,4,0],
+    ['Concert ticket resale','Sold-out show, nervous seller.',.68,1.47,.6,3,0],
+    ['Refurbished phones','A crate of phones. "Refurbished."',.60,1.69,1,10,0],
+    ['Street race side bet','The red car looks fast.',.40,2.5,.3,8,0],
+    ['Underground poker seat','Smoky room, sharp players.',.33,3.06,.5,8,0],
+    ['Midnight cargo run','Do not ask what is in the van.',.50,2.06,1,25,0],
+    ['Private casino night','Invitation only, no limits.',.48,2.08,.5,6,1],
+    ['Mystery art flip','A masterpiece, or a very good fake.',.55,1.88,2,12,1],
+    ['Offshore regatta syndicate','Long odds, longer yachts.',.24,4.25,1,15,1],
+  ];
+  function makeOffers(){
+    const t = tierIdx(), pool = DEALS.filter(d => !d[6] || t >= 3);
+    S.offers = [];
+    while (S.offers.length < 3){
+      const d = pool.splice(Math.floor(rng()*pool.length),1)[0];
+      const raw = 400*tier().scale*rand(.4,1.4)*(d[6]?2:1), unit = 50*(t>2?10:1);
+      S.offers.push({id:S.uid++, name:d[0], text:d[1], p:d[2], mult:d[3], days:d[4], heat:d[5], hr:d[6], stake:Math.max(unit,Math.round(raw/unit)*unit)});
+    }
+  }
+  function takeDeal(id){
+    const o = S.offers.find(x => x.id===id);
+    if (!o) return bad('That offer is gone');
+    if (S.deals.length >= 3) return bad('You can only run three deals at once');
+    if (!debit('cash', o.stake)) return bad(`You need ${usd(o.stake)} in cash`);
+    S.offers = S.offers.filter(x => x !== o);
+    S.heat = clamp(S.heat+o.heat,0,100);
+    S.deals.push({id:o.id, name:o.name, stake:o.stake, mult:o.mult, p:o.p, end:S.tick+Math.round(o.days*TPD)});
+    log('Street', `${o.name}: cash put in`, -o.stake);
+    return {ok:true};
+  }
+  function settleDeals(){
+    for (const d of S.deals.filter(x => S.tick >= x.end)){
+      S.deals = S.deals.filter(x => x !== d);
+      const win = rng() < d.p, pay = win ? d.stake*d.mult : 0;
+      credit('cash', pay);
+      log('Street', `${d.name} ${win?'paid out':'went bad'}`, win ? pay : 0);
+      emit('deal', {name:d.name, win, pnl:pay-d.stake});
+    }
+  }
+  // Tip sellers: chance the tip is true, chance it is a trap, rest are duds.
+  const TIPSTERS = [
+    {n:'Bartender',        text:'Hears everything, understands half of it.', price:120, yes:.42, trap:.18, heat:2,  wait:1},
+    {n:'Broker\'s assistant',text:'Sees the order flow. Needs rent money.',  price:350, yes:.55, trap:.16, heat:6,  wait:2},
+    {n:'Boardroom insider',text:'Expensive and very illegal.',              price:900, yes:.68, trap:.14, heat:18, wait:3},
+  ];
+  const tipPrice = k => TIPSTERS[k].price*tier().scale;
+  function buyTip(k){
+    const src = TIPSTERS[k];
+    if (!src) return bad('No such contact');
+    if (S.tick < S.tipAt[k]) return bad('They have nothing new yet');
+    const cost = tipPrice(k);
+    if (!debit('cash', cost)) return bad(`You need ${usd(cost)} in cash`);
+    S.tipAt[k] = S.tick + src.wait*TPD;
+    S.heat = clamp(S.heat+src.heat,0,100);
+    const i = Math.floor(rng()*CO.length), dir = rng()<.5 ? 1 : -1, r = rng(), wait = rand(.3,1.3);
+    const tip = {id:S.uid++, t:S.tick, src:src.n, i, dir, done:''};
+    S.tips.unshift(tip);
+    if (S.tips.length > 8) S.tips.length = 8;
+    if (r < src.yes) schedule({...companyEvent(i,dir,rand(.05,.11)), tip:tip.id}, wait);
+    else if (r < src.yes+src.trap) schedule({...companyEvent(i,-dir,rand(.05,.11)), tip:tip.id}, wait);
+    else schedule({kind:'',text:'',hits:[],reg:0,tip:tip.id}, 1.4);
+    log('Street', `Tip from ${src.n} on ${CO[i].tk}`, -cost);
+    return {ok:true, tip};
+  }
+  const JOB_LIMIT = 2500;
+  function oddJob(){
+    if (S.tick < S.jobAt) return bad('No work until tomorrow');
+    if (totals().assets >= JOB_LIMIT) return bad('You are too well off for odd jobs');
+    const pay = Math.round(rand(40,120));
+    S.jobAt = S.tick+TPD;
+    credit('cash', pay);
+    log('Street', 'Odd job', pay);
+    return {ok:true, pay};
+  }
+  const bribeCost = () => Math.round((50+S.heat*8)*tier().scale);
+  function bribe(){
+    if (S.heat < 5) return bad('Nobody is looking for you');
+    const c = bribeCost();
+    if (!debit('cash', c)) return bad(`You need ${usd(c)} in cash`);
+    S.heat = Math.max(0, S.heat-50);
+    log('Street', 'Paid someone to look away', -c);
+    return {ok:true};
+  }
+  /* Loan shark: 6% a day, everything due in 7 days, cash only. */
+  function takeShark(amt){
+    amt = Math.floor(amt);
+    if (S.shark) return bad('You already owe the shark');
+    if (!fin(amt) || amt < 100) return bad('Enter at least $100');
+    if (amt > tier().shark) return bad(`The shark offers up to ${usd(tier().shark)}`);
+    S.shark = {principal:amt, bal:amt, rate:.06, due:day()+7, start:day(), total:0, nw:netWorth()};
+    credit('cash', amt);
+    log('Street', 'Borrowed from the loan shark', amt);
+    return {ok:true};
+  }
+  function paySharkRaw(amt){ const s = S.shark; s.bal = Math.max(0,s.bal-amt); s.total += amt; if (s.bal < .01) finishDebt('shark'); }
+  function payShark(amt){
+    if (!S.shark) return bad('You owe the shark nothing');
+    if (!fin(amt) || amt <= 0) return bad('Enter an amount');
+    amt = Math.min(Math.ceil(S.shark.bal*100)/100, Math.floor(amt*100)/100);
+    if (!debit('cash', amt)) return bad('The shark only takes cash, and you do not have enough');
+    log('Street', 'Paid the loan shark', -amt);
+    paySharkRaw(amt);
+    return {ok:true, amt};
+  }
+  function sharkDay(){
+    const s = S.shark;
+    if (!s) return;
+    s.bal = Math.min(s.principal*DEBT_CAP, s.bal*(1+s.rate));
+    if (day() < s.due) return;
+    s.due = day()+3;
+    let took = 0;
+    for (const [acct,share] of [['cash',1],['bank',.5]]){
+      if (!S.shark) break;
+      const t = Math.floor(Math.min(Math.ceil(S.shark.bal*100)/100, S[acct]*share)*100)/100;
+      if (t > 0 && debit(acct,t)){ took += t; paySharkRaw(t); }
+    }
+    if (took) log('Street', 'The shark\'s crew collected', -took);
+    if (S.shark) S.shark.bal = Math.min(s.principal*DEBT_CAP, S.shark.bal*1.15);
+    S.graceUntil = Math.max(S.graceUntil, S.tick+GRACE_DAYS*TPD);
+    emit('robbed', {title:'The shark came to collect', text:`They took ${usd(took)}. ${S.shark ? `You still owe ${usd(S.shark.bal)}, plus a 15% "inconvenience fee". Next visit in 3 days.` : 'You are square. For now.'}`});
+  }
+
+  /* ---------- One simulation step ---------- */
+  function tick(){
+    S.tick++;
+    stepPrices(S.tick);
+    const due = S.events.filter(e => S.tick >= e.at);
+    if (due.length){ S.events = S.events.filter(e => S.tick < e.at); due.forEach(fire); }
+    if (rng() < 3.2/TPD) randomNews();
+
+    for (const f of [...S.futs]){
+      if (f.margin+futPnl(f) <= f.margin*LIQ_AT) closeFut(f.id,'liquidated');
+      else if (f.stop && f.dir*(futExit(f)-f.stop) <= 0) closeFut(f.id,'stopped out');
+    }
+    for (const s of [...S.stocks])
+      if (s.stop && price(s.i)*(1-halfSpread(s.i,s.qty*price(s.i))) <= s.stop) sellStock(s.i,s.qty,'stopped out');
+    for (const o of [...S.opts]) if (S.tick >= o.exp) closeOpt(o.id,'expired');
+    settleDeals();
+
+    if (S.tick % (TPD/4) === 0){ streetRisk(); S.heat = Math.max(0, S.heat-2.5); }
+    if (S.tick % S.nwStep === 0){
+      S.nw.push(Math.round(netWorth()));
+      if (S.nw.length > 240){ S.nw = S.nw.filter((_,i) => i%2===0); S.nwStep *= 2; }  // thin old points
+    }
+    if (S.tick % TPD === 0) newDay();
+    if (S.tick % 4 === 0) checkProgress();
+  }
+  function newDay(){
+    const interest = S.bank*tier().apy;
+    if (interest >= .01) credit('bank', interest);
+    loanDay(); sharkDay();
+    makeOffers(); earningsCalendar();
+    S.a.forEach(a => a.open = a.p);
+    S.dayNet = netWorth();
+    emit('day', {});
+  }
+  function checkProgress(){
+    const t = totals(), old = tierIdx();
+    if (t.net > S.peak) S.peak = t.net;
+    if (tierIdx() > old) emit('tier', tier());
+    let hit = 0;
+    while (S.ms < MILESTONES.length && t.net >= MILESTONES[S.ms]) hit = MILESTONES[S.ms++];
+    if (hit) emit('milestone', {at:hit});
+    if (!S.wiped && t.assets < 100){ S.wiped = true; emit('wiped', {}); }
+    else if (S.wiped && t.assets > 1000) S.wiped = false;
+  }
+
+  /* ---------- Loading a save ----------
+     Nothing in the file is trusted: every field is type-checked and clamped,
+     and any damaged entry is dropped instead of breaking the game. */
+  function load(text){
+    let d;
+    try { d = JSON.parse(text); } catch { return false; }
+    if (!d || d.v !== 1 || !Array.isArray(d.a) || d.a.length !== CO.length) return false;
+    const N = (v,def,lo=0,hi=MAX_MONEY) => typeof v==='number' && fin(v) ? clamp(v,lo,hi) : def;
+    const T = v => typeof v==='string' ? v.slice(0,200) : '';
+    const L = (v,max,f) => (Array.isArray(v)?v:[]).slice(0,max).filter(x => x && typeof x==='object').map(f).filter(Boolean);
+    const I = v => Number.isInteger(v) && v>=0 && v<CO.length;
+    const pos = (...v) => v.every(x => typeof x==='number' && fin(x) && x>0 && x<=MAX_MONEY);
+    const any = v => N(v,0,-MAX_MONEY);
+    const s = fresh();
+    for (const k of ['tick','cash','bank','graceUntil','jobAt','noLoanUntil','peak']) s[k] = N(d[k],s[k]);
+    s.tick = Math.floor(s.tick);
+    s.uid = Math.floor(N(d.uid,1e6,1,1e12)); s.regime = N(d.regime,1,1,2.2); s.credit = N(d.credit,650,300,850);
+    s.lastBust = N(d.lastBust,-999,-999); s.heat = N(d.heat,0,0,100); s.ms = Math.floor(N(d.ms,0,0,MILESTONES.length));
+    s.autopay = d.autopay !== false; s.wiped = !!d.wiped; s.dayNet = any(d.dayNet);
+    for (let i=0;i<CO.length;i++){
+      const a = d.a[i] || {}, b = CO[i].p0;
+      const p = N(a.p,b,b*.02,b*41);
+      s.a[i] = {p, f:N(a.f,Math.log(p),Math.log(b)-3.5,Math.log(b)+3.5), vm:N(a.vm,1,1,3), open:N(a.open,p,b*.02,b*41),
+        c:L(a.c,MAX_CANDLES,c => pos(c[0],c[1],c[2],c[3]) ? [c[0],c[1],c[2],c[3]] : null)};
+      if (!s.a[i].c.length) s.a[i].c = [[p,p,p,p]];
+    }
+    s.stocks = L(d.stocks,10,x => I(x.i)&&pos(x.id,x.qty,x.cost) ? {id:x.id,i:x.i,qty:Math.floor(x.qty),cost:x.cost,stop:N(x.stop,0)} : null)
+      .filter((x,k,arr) => x.qty>0 && arr.findIndex(y => y.i===x.i)===k);
+    s.futs = L(d.futs,12,x => I(x.i)&&pos(x.id,x.margin,x.qty,x.entry)&&LEVS.includes(x.lev)&&(x.dir===1||x.dir===-1)
+      ? {id:x.id,i:x.i,dir:x.dir,lev:x.lev,margin:x.margin,qty:x.qty,entry:x.entry,hs:N(x.hs,.001,0,.02),stop:N(x.stop,0),fee:N(x.fee,0)} : null);
+    s.opts = L(d.opts,20,x => I(x.i)&&pos(x.id,x.k,x.qty,x.exp,x.cost)&&['call','put'].includes(x.type)
+      ? {id:x.id,i:x.i,type:x.type,k:x.k,qty:Math.floor(x.qty),hs:N(x.hs,.025,0,.2),cost:x.cost,exp:x.exp} : null).filter(o => o.qty>0);
+    s.events = L(d.events,100,x => pos(x.at) ? {at:x.at,kind:T(x.kind),text:T(x.text),reg:N(x.reg,0,0,1),tip:N(x.tip,0),
+      hits:L(x.hits,10,h => I(h[0]) ? [h[0],N(h[1],0,-.3,.3),N(h[2],0,0,1)] : null)} : null);
+    s.news = L(d.news,80,x => ({id:N(x.id,0),t:N(x.t,0),kind:T(x.kind),text:T(x.text),tags:L(x.tags,10,h => I(h[0]) ? [h[0],Math.sign(any(h[1]))] : null)}));
+    const l = d.loan;
+    if (l && pos(l.principal,l.bal,l.rate,l.inst)) s.loan = {principal:l.principal,bal:Math.min(l.bal,l.principal*DEBT_CAP),rate:Math.min(l.rate,.04),inst:l.inst,paid:N(l.paid,0),total:N(l.total,0),start:N(l.start,0),due:N(l.due,0),missed:N(l.missed,0,0,9),def:!!l.def,nw:any(l.nw)};
+    const k = d.shark;
+    if (k && pos(k.principal,k.bal)) s.shark = {principal:k.principal,bal:Math.min(k.bal,k.principal*DEBT_CAP),rate:.06,due:N(k.due,0),start:N(k.start,0),total:N(k.total,0),nw:any(k.nw)};
+    s.offers = L(d.offers,3,x => pos(x.id,x.p,x.mult,x.days,x.stake) ? {id:x.id,name:T(x.name),text:T(x.text),p:Math.min(1,x.p),mult:Math.min(5,x.mult),days:x.days,heat:N(x.heat,0,0,100),hr:x.hr?1:0,stake:x.stake} : null);
+    s.deals = L(d.deals,3,x => pos(x.id,x.stake,x.mult,x.p,x.end) ? {id:x.id,name:T(x.name),stake:x.stake,mult:Math.min(5,x.mult),p:Math.min(1,x.p),end:x.end} : null);
+    s.tipAt = [0,1,2].map(n => N((d.tipAt||[])[n],0));
+    s.tips = L(d.tips,8,x => I(x.i)&&pos(x.id) ? {id:x.id,t:N(x.t,0),src:T(x.src),i:x.i,dir:x.dir<0?-1:1,done:T(x.done)} : null);
+    s.ledger = L(d.ledger,300,x => ({t:N(x.t,0),cat:T(x.cat),text:T(x.text),amt:typeof x.amt==='number'?any(x.amt):null}));
+    s.nw = (Array.isArray(d.nw)?d.nw:[]).slice(-240).filter(x => typeof x==='number' && fin(x));
+    s.nwStep = Math.floor(N(d.nwStep,60,60,1e9));
+    const q = d.stats || {}, recs = v => L(v,5,x => ({t:N(x.t,0),tk:T(x.tk),label:T(x.label),pnl:any(x.pnl),pct:any(x.pct),reason:T(x.reason)}));
+    s.stats = {real:any(q.real),wins:N(q.wins,0),losses:N(q.losses,0),liqs:N(q.liqs,0),fees:N(q.fees,0),interest:N(q.interest,0),
+      best:recs(q.best),worst:recs(q.worst),liqList:recs(q.liqList),
+      comebacks:L(q.comebacks,10,x => ({t:N(x.t,0),who:T(x.who),principal:N(x.principal,0),paid:N(x.paid,0),days:N(x.days,0),from:any(x.from),to:any(x.to)}))};
+    S = s;
+    return true;
+  }
+  // Prices are trimmed to 6 significant digits to keep saves small.
+  const save = () => JSON.stringify(S, function(k,v){ return k==='c' ? v.map(c => c.map(x => +x.toPrecision(6))) : v; });
+
+  return {
+    TPD, CO, SECTORS, TIERS, LEVS, LOT, TIPSTERS, JOB_LIMIT, TERM, GAP, GRACE_DAYS,
+    get S(){ return S; }, on:f => listeners.push(f), setRng:f => { rng = f || Math.random; },
+    newGame, load, save, tick, day, price, halfSpread, exposure, totals, netWorth, debt, tier, tierIdx,
+    stockQuote, buyStock, sellStock, stockValue, futQuote, openFut, closeFut, topUp, futPnl, futEquity, futExit, liqPrice, futName,
+    optQuote, buyOpt, closeOpt, optBid, optValue, optDays, optName, strikes, intrinsic, bs, iv, setStop,
+    transferQuote, transfer, loanQuote, takeLoan, payLoan, loanMax, loanRate, loanDue, installment, bankrupt,
+    riskPerDay, inGrace, takeDeal, buyTip, tipPrice, oddJob, bribe, bribeCost, takeShark, payShark,
+  };
+})();
+</script>
+
+<script>
+/* =====================================================================
+   UI - rendering, sound, settings, input and the main loops.
+   Performance rules:
+     * Text is written to the DOM only when it actually changed.
+     * Panels rebuild only when their structure changes (see view()).
+     * Canvases redraw only when something in them moved.
+     * Animations use transform and opacity only.
+   ===================================================================== */
+(() => {
+'use strict';
+const E = Engine, $ = id => document.getElementById(id);
+const SAVE_KEY = 'deadcat.save', SET_KEY = 'deadcat.settings';
+const store = {                                     // storage may be blocked
+  get(k){ try { return localStorage.getItem(k); } catch { return null; } },
+  set(k,v){ try { localStorage.setItem(k,v); return true; } catch { return false; } },
+};
+
+/* ---------- Formatting ---------- */
+const nf0 = new Intl.NumberFormat('en-US',{maximumFractionDigits:0});
+const nf2 = new Intl.NumberFormat('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+const money = v => {
+  const a = Math.abs(v), s = v < -.004 ? '-$' : '$';
+  return a >= 1e9 ? s+nf2.format(a/1e9)+'B' : a >= 1e7 ? s+nf2.format(a/1e6)+'M' : a >= 1e5 ? s+nf0.format(a) : s+nf2.format(a);
+};
+const signed = v => (v > 0 ? '+' : '')+money(v);
+const pct = (v,d=2) => (v > 0 ? '+' : '')+(v*100).toFixed(d)+'%';
+const col = v => v > .004 ? 'g' : v < -.004 ? 'r' : 'm';
+const esc = s => String(s).replace(/[&<>"']/g, c => '&#'+c.charCodeAt(0)+';');
+const stamp = t => { const m = (t%E.TPD)*6; return `D${Math.floor(t/E.TPD)+1} ${String(Math.floor(m/60)).padStart(2,'0')}:${String(m%60).padStart(2,'0')}`; };
+const span = d => d >= 1 ? d.toFixed(1)+' days' : Math.max(0,Math.ceil(d*24))+' hours';
+const parse = s => { const v = parseFloat(String(s||'').replace(/[$,%\s]/g,'')); return Number.isFinite(v) ? v : 0; };
+
+/* ---------- Settings ---------- */
+const PRESETS = {
+  low:   {fps:15, blur:false, glow:false, flash:false, shake:false, roll:false, dpr:1,   hz:4},
+  medium:{fps:30, blur:false, glow:true,  flash:true,  shake:true,  roll:true,  dpr:1.5, hz:8},
+  high:  {fps:60, blur:true,  glow:true,  flash:true,  shake:true,  roll:true,  dpr:3,   hz:12},
+};
+const PRESET_NAMES = {low:'Low',medium:'Medium',high:'High'};
+let cfg = {preset:'medium', ...PRESETS.medium, showFps:false, sound:true, vol:.5,
+  calm: typeof matchMedia==='function' && matchMedia('(prefers-reduced-motion: reduce)').matches};
+(function loadSettings(){
+  let d; try { d = JSON.parse(store.get(SET_KEY)); } catch {}
+  if (!d) return;
+  if (PRESETS[d.preset]) cfg = {...cfg, ...PRESETS[d.preset], preset:d.preset};
+  for (const k of ['blur','glow','flash','shake','roll','showFps','sound','calm']) if (typeof d[k]==='boolean') cfg[k] = d[k];
+  if ([15,30,60].includes(d.fps)) cfg.fps = d.fps;
+  if (d.vol >= 0 && d.vol <= 1) cfg.vol = d.vol;
+})();
+const motion = k => cfg[k] && !cfg.calm;            // "Reduce motion" overrides each toggle
+const isCustom = () => Object.keys(PRESETS[cfg.preset]).some(k => cfg[k] !== PRESETS[cfg.preset][k]);
+function applySettings(){
+  document.body.classList.toggle('fx-blur', cfg.blur);
+  document.body.classList.toggle('fx-glow', cfg.glow);
+  $('fps').hidden = !cfg.showFps;
+  setText($('muteBtn'), cfg.sound ? 'Sound on' : 'Sound off');
+  store.set(SET_KEY, JSON.stringify(cfg));
+  sizeAll();
+}
+
+/* ---------- DOM helpers ---------- */
+function setText(el, s){ if (el._t !== s){ el._t = s; el.textContent = s; } }
+function setCls(el, c){ if (el._c !== c){ el._c = c; el.className = c; } }
+
+/* view(root, signature, build): rebuilds HTML only when the signature changes.
+   In between, just the live values registered through L() are refreshed.
+   L(fn) makes a text slot; fn returns 'text' or ['text','class'].
+   L.bar(fn) makes a meter; fn returns [0..1, 'class']. */
+let pointerDown = false;
+addEventListener('pointerdown', () => { pointerDown = true; }, true);
+for (const e of ['pointerup','pointercancel','blur']) addEventListener(e, () => setTimeout(() => { pointerDown = false; }, 0), true);
+function view(root, sig, build){
+  if (root._sig !== sig && !(pointerDown && root._sig !== undefined)){   // never swap a button mid-click
+    const fns = [];
+    const L = (fn, cls='') => { fns.push(fn); return `<span class="num" data-l="${fns.length-1}" data-c="${cls}"></span>`; };
+    L.bar = fn => { fns.push(fn); return `<div class="meter"><i data-l="${fns.length-1}" data-bar="1"></i></div>`; };
+    const act = document.activeElement, keep = act && root.contains(act) && act.id ? [act.id, act.selectionStart] : null;
+    root.innerHTML = build(L);
+    root._sig = sig;
+    root._live = [...root.querySelectorAll('[data-l]')].map(el => [el, fns[+el.dataset.l], !!el.dataset.bar, el.dataset.c]);
+    root.querySelectorAll('input[type=text][id]').forEach(i => { i.value = form[i.id] || ''; });
+    if (keep && $(keep[0])){ $(keep[0]).focus(); try { $(keep[0]).setSelectionRange(keep[1],keep[1]); } catch {} }
+  }
+  for (const [el,fn,bar,extra] of root._live){
+    const v = fn();
+    if (bar){
+      const t = `scaleX(${Math.min(1,Math.max(0,v[0]||0)).toFixed(3)})`;
+      if (el._t !== t){ el._t = t; el.style.transform = t; }
+      setCls(el, v[1]||'');
+    } else if (Array.isArray(v)){ setText(el, v[0]); setCls(el, 'num '+(v[1]||'')+' '+extra); }
+    else setText(el, v);
+  }
+}
+const kv = (k,v) => `<div class="kv"><span>${k}</span>${v}</div>`;
+const btn = (label,act,v='',cls='',dis=false) => `<button class="btn ${cls}" data-act="${act}" data-v="${v}" ${dis?'disabled':''}>${label}</button>`;
+const input = (id,label,ph='') => `<div class="field"><label for="${id}">${label}</label><input type="text" inputmode="decimal" autocomplete="off" id="${id}" placeholder="${ph}"></div>`;
+
+/* ---------- UI state ---------- */
+let ui = {tab:'market', sel:0, mode:'stock', side:'buy', dir:1, lev:5, type:'call', exp:3, k:0, candles:true, filter:'All'};
+const form = {};                                    // text typed into inputs, by id
+let speed = 1, gen = 0, modalOpen = false, dirty = true;
+
+/* ---------- Sound: synthesized with the Web Audio API ---------- */
+let ac = null, lastSfx = {};
+function tone(f, dur, type='sine', gain=.2, at=0, to=0){
+  const t = ac.currentTime+at, o = ac.createOscillator(), g = ac.createGain();
+  o.type = type; o.frequency.setValueAtTime(f,t);
+  if (to) o.frequency.exponentialRampToValueAtTime(to,t+dur);
+  g.gain.setValueAtTime(0,t);
+  g.gain.linearRampToValueAtTime(gain*cfg.vol,t+.006);
+  g.gain.exponentialRampToValueAtTime(.0001,t+dur);
+  o.connect(g).connect(ac.destination); o.start(t); o.stop(t+dur+.02);
+}
+const SFX = {
+  click(){ tone(900,.05,'square',.05); },
+  cash(){ tone(2200,.05,'square',.08); tone(1568,.35,'triangle',.3,.05); tone(2093,.55,'triangle',.3,.13); },
+  big(){ SFX.cash(); [523,659,784,1047,1319].forEach((f,i) => tone(f,.4,'triangle',.22,.2+i*.09)); },
+  loss(){ tone(240,.25,'triangle',.25,0,150); },
+  liq(){ tone(150,.7,'sawtooth',.35,0,70); tone(157,.7,'square',.18,0,72); },
+  alert(){ tone(660,.12,'square',.09); tone(520,.16,'square',.09,.14); },
+  heart(){ tone(62,.13,'sine',.8,0,42); tone(56,.15,'sine',.6,.17,38); },
+};
+function sfx(name){
+  if (!cfg.sound || !ac || ac.state !== 'running') return;
+  const n = performance.now();
+  if (n-(lastSfx[name]||0) < 140) return;           // no machine-gun audio at 20x
+  lastSfx[name] = n; SFX[name]();
+}
+function wakeAudio(){
+  try { ac = ac || new (window.AudioContext||window.webkitAudioContext)(); if (ac.state==='suspended') ac.resume(); } catch {}
+}
+addEventListener('pointerdown', wakeAudio); addEventListener('keydown', wakeAudio);
+
+/* ---------- Effects ---------- */
+const canAnim = !!Element.prototype.animate;
+function toast(title, text='', cls=''){
+  const box = $('toasts'), el = document.createElement('div');
+  el.className = 'toast '+cls;
+  el.innerHTML = `<b>${esc(title)}</b>${esc(text)}`;
+  box.append(el);
+  while (box.children.length > 4) box.firstChild.remove();
+  if (canAnim && !cfg.calm) el.animate([{opacity:0,transform:'translateX(-24px)'},{opacity:1,transform:'none'}],{duration:180,easing:'ease-out'});
+  setTimeout(() => el.remove(), 5200);
+}
+function shake(px){
+  if (!canAnim || !motion('shake')) return;
+  const k = [];
+  for (let i=0;i<9;i++){ const a = px*(1-i/9); k.push({transform:`translate(${(Math.random()*2-1)*a}px,${(Math.random()*2-1)*a}px)`}); }
+  k.push({transform:'none'});
+  $('app').animate(k,{duration:430});
+}
+function flash(el, up){
+  if (!canAnim || !motion('flash')) return;
+  const f = el.closest('.stat').querySelector('.flash');
+  f.style.background = up ? 'var(--green)' : 'var(--red)';
+  f.animate([{opacity:.38},{opacity:0}],{duration:650,easing:'ease-out'});
+}
+function banner(text, sub, cls){
+  if (!canAnim) return;
+  const b = $('big');
+  b.className = cls; b.children[0].textContent = text; b.children[1].textContent = sub;
+  const from = cfg.calm ? 'none' : 'scale(.7)';
+  b.animate([{opacity:0,transform:from},{opacity:1,transform:'none',offset:.12},{opacity:1,transform:'none',offset:.75},{opacity:0,transform:'none'}],{duration:2100});
+}
+function burst(){
+  if (!canAnim || !motion('flash')) return;
+  const box = $('bits'); box.textContent = '';
+  for (let i=0;i<22;i++){
+    const e = document.createElement('i'), a = Math.random()*6.28, d = 160+Math.random()*320;
+    e.style.background = i%3 ? 'var(--green)' : 'var(--amber)';
+    box.append(e);
+    e.animate([{opacity:1,transform:'none'},{opacity:0,transform:`translate(${Math.cos(a)*d}px,${Math.sin(a)*d+140}px) rotate(${a*200}deg)`}],{duration:900+Math.random()*500,easing:'cubic-bezier(.15,.7,.4,1)'}).onfinish = () => e.remove();
+  }
+}
+
+/* ---------- Rolling header numbers (at most 20 updates a second) ---------- */
+const rollers = {};
+function roller(id, get, big){ rollers[id] = {el:$(id), get, cur:null, seen:null, big}; }
+let rollAt = 0;
+function rollNumbers(now){
+  if (now-rollAt < 50) return;
+  rollAt = now;
+  const t = snap();
+  for (const id in rollers){
+    const r = rollers[id], v = r.get(t);
+    if (r.cur === null) r.cur = r.seen = v;
+    const jump = v-r.seen;
+    if (Math.abs(jump) >= Math.max(1, Math.abs(r.seen)*r.big)) flash(r.el, jump>0);
+    r.seen = v;
+    r.cur = !motion('roll') || Math.abs(v-r.cur) < Math.max(.01,Math.abs(v)*.0002) ? v : r.cur+(v-r.cur)*.28;
+    setText(r.el, money(r.cur));
+  }
+}
+roller('hNet', t => t.net, .02);
+roller('hCash', () => E.S.cash, 0);
+roller('hBank', () => E.S.bank, .0015);
+roller('hDebt', t => t.debt, .05);
+// Totals are computed once per tick and shared by everything that needs them.
+let snapKey = '', snapVal = null;
+function snap(){
+  const s = E.S, k = `${gen}|${s.tick}|${s.cash}|${s.bank}|${s.futs.length}|${s.opts.length}|${s.stocks.length}|${s.uid}|${E.debt()}`;
+  if (k !== snapKey){ snapKey = k; snapVal = E.totals(); }
+  return snapVal;
+}
+
+/* ---------- Canvas ---------- */
+const chart = $('chart'), nwChart = $('nwChart');
+function fit(cv){                                   // device pixel ratio is capped by preset
+  const r = Math.min(devicePixelRatio||1, cfg.dpr), w = cv.clientWidth, h = cv.clientHeight;
+  if (!w || !h) return false;
+  const W = Math.round(w*r), H = Math.round(h*r);
+  if (cv.width !== W || cv.height !== H){ cv.width = W; cv.height = H; }
+  cv._w = w; cv._h = h;
+  cv.getContext('2d').setTransform(r,0,0,r,0,0);
+  return true;
+}
+let chartKey = '', nwKey = '', sparkKey = '', shown = {sel:-1,p:0}, hover = null;
+function sizeAll(){ chartKey = nwKey = sparkKey = ''; fit(chart); fit(nwChart); }
+addEventListener('resize', sizeAll);
+chart.addEventListener('pointermove', e => { const b = chart.getBoundingClientRect(); hover = [Math.round(e.clientX-b.left),Math.round(e.clientY-b.top)]; });
+chart.addEventListener('pointerleave', () => { hover = null; });
+
+function drawChart(){
+  const S = E.S, a = S.a[ui.sel];
+  // Ease the last price towards its real value so motion is smooth between ticks.
+  if (shown.sel !== ui.sel || !motion('roll')) shown = {sel:ui.sel, p:a.p};
+  else shown.p = Math.abs(a.p-shown.p) < a.p*2e-5 ? a.p : shown.p+(a.p-shown.p)*Math.min(1,9/cfg.fps);
+  const key = `${gen}|${S.tick}|${ui.sel}|${ui.candles}|${shown.p}|${hover}|${S.uid}|${S.futs.length}|${S.stocks.length}`;
+  if (key === chartKey) return;                     // nothing moved: skip the repaint
+  if (!chart._w && !fit(chart)) return;
+  chartKey = key;
+  const g = chart.getContext('2d'), W = chart._w, H = chart._h, right = 66, top = 10, bot = 20;
+  const cw = 7, n = Math.min(a.c.length, Math.floor((W-right)/cw)), cs = a.c.slice(-n);
+  let lo = Infinity, hi = -Infinity;
+  for (const c of cs){ if (c[2]<lo) lo = c[2]; if (c[1]>hi) hi = c[1]; }
+  lo = Math.min(lo,shown.p); hi = Math.max(hi,shown.p);
+  const pad = Math.max((hi-lo)*.08, a.p*.002); lo -= pad; hi += pad;
+  const y = p => top+(hi-p)/(hi-lo)*(H-top-bot), x = i => W-right-(n-i)*cw+cw/2;
+  g.clearRect(0,0,W,H);
+  g.font = '12px Consolas,ui-monospace,monospace'; g.textBaseline = 'middle'; g.lineWidth = 1;
+  // Grid and price axis
+  g.strokeStyle = '#18212b'; g.fillStyle = '#8492a3'; g.beginPath();
+  for (let i=0;i<=4;i++){ const p = lo+(hi-lo)*(i+.5)/5, yy = Math.round(y(p))+.5; g.moveTo(0,yy); g.lineTo(W-right,yy); g.fillText(p.toFixed(2),W-right+7,yy); }
+  g.stroke();
+  // Day separators
+  const perDay = E.TPD/8, first = Math.floor(S.tick/8)-n+1;
+  g.beginPath();
+  for (let i=0;i<n;i++) if ((first+i)%perDay===0 && first+i>=0){ const xx = Math.round(x(i))-3.5; g.moveTo(xx,0); g.lineTo(xx,H-bot); if (xx < W-right-34) g.fillText('D'+((first+i)/perDay+1),xx+4,H-9); }
+  g.stroke();
+  // Price: one path per color instead of one draw call per candle
+  if (ui.candles){
+    for (const up of [true,false]){
+      g.beginPath(); g.fillStyle = up ? '#1fe08a' : '#ff4d64';
+      cs.forEach((c,i) => {
+        const cl = i===n-1 ? shown.p : c[3];
+        if ((cl>=c[0]) !== up) return;
+        const xx = Math.round(x(i)), t = y(Math.max(cl,c[0])), b = y(Math.min(cl,c[0]));
+        g.rect(xx, y(Math.max(c[1],cl)), 1, y(Math.min(c[2],cl))-y(Math.max(c[1],cl)));
+        g.rect(xx-2, t, 5, Math.max(1,b-t));
+      });
+      g.fill();
+    }
+  } else {
+    g.beginPath(); g.strokeStyle = '#ffb224'; g.lineWidth = 1.6;
+    cs.forEach((c,i) => { const yy = y(i===n-1 ? shown.p : c[3]); i ? g.lineTo(x(i),yy) : g.moveTo(x(i),yy); });
+    g.stroke(); g.lineWidth = 1;
+  }
+  // Entry, stop and liquidation lines
+  const mark = (p,color,label) => {
+    if (!(p > lo && p < hi)) return;
+    const yy = Math.round(y(p))+.5;
+    g.strokeStyle = g.fillStyle = color; g.setLineDash([5,4]); g.beginPath(); g.moveTo(0,yy); g.lineTo(W-right,yy); g.stroke(); g.setLineDash([]);
+    g.fillText(label,6,yy-8);
+  };
+  S.futs.forEach(f => { if (f.i===ui.sel){ mark(f.entry,'#8fa3b8',E.futName(f)); mark(E.liqPrice(f),'#ff4d64','Liquidation'); mark(f.stop,'#ffb224','Stop'); } });
+  S.stocks.forEach(s => { if (s.i===ui.sel){ mark(s.cost/s.qty,'#8fa3b8','Average cost'); mark(s.stop,'#ffb224','Stop'); } });
+  // Last price tag
+  const tag = (p,bg,fg) => { const yy = Math.round(y(p)); g.fillStyle = bg; g.fillRect(W-right+1,yy-9,right-1,18); g.fillStyle = fg; g.fillText(p.toFixed(2),W-right+7,yy+1); };
+  const upNow = shown.p >= a.open;
+  g.strokeStyle = upNow ? '#1fe08a' : '#ff4d64'; g.globalAlpha = .5; g.beginPath(); g.moveTo(0,Math.round(y(shown.p))+.5); g.lineTo(W-right,Math.round(y(shown.p))+.5); g.stroke(); g.globalAlpha = 1;
+  tag(shown.p, upNow ? '#1fe08a' : '#ff4d64', '#06100b');
+  // Crosshair
+  if (hover && hover[0] < W-right && hover[1] < H-bot){
+    g.strokeStyle = '#4d5d6d'; g.beginPath(); g.moveTo(hover[0]+.5,0); g.lineTo(hover[0]+.5,H-bot); g.moveTo(0,hover[1]+.5); g.lineTo(W-right,hover[1]+.5); g.stroke();
+    tag(hi-(hover[1]-top)/(H-top-bot)*(hi-lo),'#33424f','#d8e0e9');
+    const c = cs[Math.floor((hover[0]-(W-right-n*cw))/cw)];
+    if (c){ g.fillStyle = '#0d1218'; g.fillRect(4,3,318,17); g.fillStyle = '#d8e0e9'; g.fillText(`O ${c[0].toFixed(2)}  H ${c[1].toFixed(2)}  L ${c[2].toFixed(2)}  C ${c[3].toFixed(2)}`,8,12); }
+  }
+}
+function drawSparks(){                              // once per candle, not per frame
+  const key = `${gen}|${Math.floor(E.S.tick/8)}`;
+  if (key === sparkKey) return;
+  const all = document.querySelectorAll('.wrow canvas');
+  if (!all.length) return;
+  sparkKey = key;
+  all.forEach((cv,i) => {
+    if (!fit(cv)) return;
+    const g = cv.getContext('2d'), c = E.S.a[i].c.slice(-40), v = c.map(k => k[3]);
+    const lo = Math.min(...v), hi = Math.max(...v), d = hi-lo||1;
+    g.clearRect(0,0,cv._w,cv._h); g.beginPath();
+    g.strokeStyle = v[v.length-1] >= v[0] ? '#1fe08a' : '#ff4d64'; g.lineWidth = 1.2;
+    v.forEach((p,k) => g.lineTo(k/(Math.max(1,v.length-1))*cv._w, 2+(hi-p)/d*(cv._h-4)));
+    g.stroke();
+  });
+}
+function drawNet(){
+  const S = E.S, key = `${gen}|${S.nw.length}|${S.nwStep}|${S.nw[S.nw.length-1]}`;
+  if (key === nwKey || !fit(nwChart)) return;
+  nwKey = key;
+  const g = nwChart.getContext('2d'), W = nwChart._w, H = nwChart._h, v = S.nw.length > 1 ? S.nw : [S.nw[0]||0,S.nw[0]||0];
+  let lo = Math.min(...v), hi = Math.max(...v); const pad = (hi-lo)*.1||100; lo -= pad; hi += pad;
+  const y = p => (hi-p)/(hi-lo)*H;
+  g.clearRect(0,0,W,H); g.font = '12px Consolas,ui-monospace,monospace';
+  if (lo < 0 && hi > 0){ g.strokeStyle = '#ff4d64'; g.setLineDash([4,4]); g.beginPath(); g.moveTo(0,y(0)); g.lineTo(W,y(0)); g.stroke(); g.setLineDash([]); }
+  g.beginPath(); v.forEach((p,i) => g.lineTo(i/(v.length-1)*W,y(p)));
+  g.strokeStyle = v[v.length-1] >= v[0] ? '#1fe08a' : '#ff4d64'; g.lineWidth = 1.8; g.stroke();
+  g.fillStyle = '#8492a3'; g.fillText(money(hi-pad),8,14); g.fillText(money(lo+pad),8,H-7);
+}
+
+/* ---------- Market tab ---------- */
+function buildWatch(){
+  view($('watch'), gen+'|'+ui.sel, L => E.CO.map((c,i) => `<button class="wrow ${i===ui.sel?'on':''}" data-act="sel" data-v="${i}" title="${esc(c.name)}, ${E.SECTORS[c.sec]}">
+    <span><b>${c.tk}</b><small>${E.SECTORS[c.sec]}</small></span><canvas></canvas>
+    <span class="right">${L(() => E.price(i).toFixed(2))}<br>${L(() => { const d = E.price(i)/E.S.a[i].open-1; return [pct(d),col(d*100)]; })}</span></button>`).join(''));
+}
+function buildChartHead(){
+  const i = ui.sel, c = E.CO[i], a = () => E.S.a[i];
+  view($('chead'), `${gen}|${i}|${ui.candles}`, L => `<div><b>${c.tk}</b> <span class="m">${esc(c.name)}, ${E.SECTORS[c.sec]}</span></div>
+    ${L(() => { const d = a().p/a().open-1; return [a().p.toFixed(2),col(d*100)]; },'px')}
+    <span class="m">Bid ${L(() => (a().p*(1-c.hs)).toFixed(2))}</span><span class="m">Ask ${L(() => (a().p*(1+c.hs)).toFixed(2))}</span>
+    <span class="m">Volatility ${L(() => { const v = a().vm*E.S.regime; return v>1.8 ? ['extreme','r'] : v>1.25 ? ['high','a'] : ['normal','m']; })}</span>
+    <div class="seg">${btn('Candles','ctype','1','sm '+(ui.candles?'on':''))}${btn('Line','ctype','0','sm '+(ui.candles?'':'on'))}</div>`);
+}
+const quote = () => {
+  const i = ui.sel, stop = parse(form.fStop);
+  if (ui.mode==='stock') return E.stockQuote(i, ui.side, parse(form.fQty), ui.side==='buy'?stop:0);
+  if (ui.mode==='fut') return E.futQuote(i, ui.dir, ui.lev, parse(form.fMargin), stop);
+  return E.optQuote(i, ui.type, ui.k, ui.exp, parse(form.fCon));
+};
+function buildTicket(){
+  const S = E.S, i = ui.sel, max = E.tier().lev;
+  let ks = [];
+  if (ui.mode==='opt'){
+    ks = E.strikes(i);
+    const p = E.price(i);
+    if (!(ui.k > p*.6 && ui.k < p*1.6) || ui.kFor !== i){ ui.k = ks[2]; ui.kFor = i; }
+    if (!ks.includes(ui.k)) ks = [...ks,ui.k].sort((a,b) => a-b);  // never swap the chosen strike silently
+  }
+  const show = (L,fn) => L(() => { const q = quote(); return fn(q) || ['-','m']; });
+  const has = (q,k) => Number.isFinite(q[k]);
+  view($('ticket'), [gen,i,ui.mode,ui.side,ui.dir,ui.lev,ui.type,ui.exp,ui.k,ks,max].join('|'), L => {
+    const seg = (act,opts) => `<div class="seg">${opts.map(([v,label,on,cls='',dis=false]) => btn(label,act,v,on?(cls||'on'):'',dis)).join('')}</div>`;
+    const quick = `<div class="field seg">${[.1,.25,.5,1].map(f => btn(f===1?'Max':f*100+'%','quick',f,'sm')).join('')}</div>`;
+    const amount = (id,label) => `<div class="amount">${input(id,label,'0')}${quick}</div>`;
+    const err = `<p class="note">${L(() => { const q = quote(); return q.ok ? ['Ready to trade','g'] : [q.err,'a']; })}</p>`;
+    let h = `<div class="phead">Trade ${E.CO[i].tk} <span class="m">Bank ${L(() => money(S.bank))}</span></div><div class="body">`
+      + seg('mode',[['stock','Stock',ui.mode==='stock'],['fut','Futures',ui.mode==='fut'],['opt','Options',ui.mode==='opt']]);
+    if (ui.mode==='stock'){
+      h += `<div class="field">${seg('side',[['buy','Buy',ui.side==='buy','buy'],['sell','Sell',ui.side==='sell','sell']])}</div>`
+        + amount('fQty','Shares')
+        + (ui.side==='buy' ? input('fStop','Stop-loss, % below your average cost (optional)','off') : '')
+        + kv('Fill price',show(L,q => has(q,'px') && '$'+q.px.toFixed(2)))
+        + kv('Commission',show(L,q => has(q,'fee') && money(q.fee)))
+        + (ui.side==='buy' ? kv('Stop triggers at',show(L,q => q.stop ? '$'+q.stop.toFixed(2) : ['off','m'])) : kv('Profit / loss',show(L,q => has(q,'pnl') ? [signed(q.pnl),col(q.pnl)] : ['-','m'])))
+        + kv(ui.side==='buy'?'Total cost':'You receive',show(L,q => has(q,'total') && money(q.total)))
+        + err + btn(ui.side==='buy'?'Buy shares':'Sell shares','trade','','big '+ui.side);
+    } else if (ui.mode==='fut'){
+      h += `<div class="field">${seg('dir',[[1,'Long',ui.dir>0,'buy'],[-1,'Short',ui.dir<0,'sell']])}</div>`
+        + `<div class="field"><label>Leverage</label>${seg('lev',E.LEVS.map(l => [l,l+'x',ui.lev===l,'',l>max]))}${max<50?`<p class="note">Higher leverage unlocks with your tier.</p>`:''}</div>`
+        + amount('fMargin','Margin at risk ($)')
+        + input('fStop','Stop-loss, % move against you (optional)','off')
+        + kv('Position size',show(L,q => has(q,'notional') && money(q.notional)))
+        + kv('Entry price',show(L,q => has(q,'entry') && '$'+q.entry.toFixed(2)))
+        + kv('Liquidation price',show(L,q => has(q,'liq') ? [`$${q.liq.toFixed(2)} (${pct(q.liq/E.price(i)-1,1)})`,'r'] : ['-','m']))
+        + kv('Stop triggers at',show(L,q => !q.stop ? ['off','m'] : ui.dir*(q.stop-q.liq) <= 0 ? ['after liquidation','r'] : '$'+q.stop.toFixed(2)))
+        + kv('Fee',show(L,q => has(q,'fee') && money(q.fee)))
+        + err + btn(`${ui.dir>0?'Go long':'Go short'} ${ui.lev}x`,'trade','','big '+(ui.dir>0?'buy':'sell'));
+    } else {
+      h += `<div class="field">${seg('type',[['call','Call (price rises)',ui.type==='call','buy'],['put','Put (price falls)',ui.type==='put','sell']])}</div>`
+        + `<div class="field"><label>Expires in</label>${seg('exp',[1,3,7].map(d => [d,d+(d>1?' days':' day'),ui.exp===d]))}</div>`
+        + `<div class="field"><label>Strike price</label>${seg('k',ks.map(k => [k,'$'+(+k.toFixed(2)),ui.k===k,'']))}</div>`
+        + amount('fCon',`Contracts (x${E.LOT})`)
+        + `<div class="field">`+kv('<b class="a">Break-even at expiry</b>',show(L,q => has(q,'be') && [`$${q.be.toFixed(2)} (${pct(q.need,1)})`,'a']))
+        + kv('Premium per share',show(L,q => has(q,'ask') && '$'+q.ask.toFixed(2)))
+        + L.bar(() => { const q = quote(); return [has(q,'ask') ? q.intr/q.ask : 0,'g']; })
+        + kv('Intrinsic value (real now)',show(L,q => has(q,'intr') && ['$'+q.intr.toFixed(2),'g']))
+        + kv('Time value (melts away)',show(L,q => has(q,'time') && ['$'+q.time.toFixed(2),'m']))
+        + `</div>`+kv('Total cost, your maximum loss',show(L,q => has(q,'total') && money(q.total)))
+        + err + btn(`Buy ${ui.type}`,'trade','','big '+(ui.type==='call'?'buy':'sell'));
+    }
+    return h+'</div>';
+  });
+}
+function quickFill(f){
+  const S = E.S, i = ui.sel;
+  if (ui.mode==='fut'){ form.fMargin = String(Math.floor(S.bank*f/(1+ui.lev*.0004)*100)/100); }
+  else if (ui.mode==='opt'){
+    let n = Math.floor(S.bank*f/E.optQuote(i,ui.type,ui.k,ui.exp,1).total) || 0;
+    while (n > 0 && E.optQuote(i,ui.type,ui.k,ui.exp,n).total > S.bank*f) n = Math.floor(n*.98);
+    form.fCon = String(n);
+  } else if (ui.side==='sell'){ const h = S.stocks.find(s => s.i===i); form.fQty = String(h ? Math.max(1,Math.floor(h.qty*f)) : 0); }
+  else {
+    let n = Math.floor(S.bank*f/E.stockQuote(i,'buy',1).total) || 0;
+    while (n > 0 && E.stockQuote(i,'buy',n).total > S.bank*f) n = Math.floor(n*.995);
+    form.fQty = String(n);
+  }
+  for (const id of ['fMargin','fCon','fQty']) if ($(id)) $(id).value = form[id]||'';
+}
+function doTrade(){
+  const i = ui.sel, stop = parse(form.fStop);
+  const r = ui.mode==='stock'
+    ? (ui.side==='buy' ? E.buyStock(i,parse(form.fQty),stop) : E.sellStock(i,parse(form.fQty)))
+    : ui.mode==='fut' ? E.openFut(i,ui.dir,ui.lev,parse(form.fMargin),stop)
+    : E.buyOpt(i,ui.type,ui.k,ui.exp,parse(form.fCon));
+  if (r.ok && !(ui.mode==='stock' && ui.side==='sell')) toast('Order filled',`${E.CO[i].tk}, ${money(r.total)} from your bank account`);
+  return r;
+}
+
+/* ---------- Positions table (used on two tabs) ---------- */
+function buildPositions(root){
+  const S = E.S;
+  const sig = [gen, ...S.stocks.map(s => `s${s.id}:${s.qty}:${s.stop}`), ...S.futs.map(f => `f${f.id}:${f.margin}:${f.stop}`), ...S.opts.map(o => 'o'+o.id)].join('|');
+  view(root, sig, L => {
+    if (!S.stocks.length && !S.futs.length && !S.opts.length) return '<div class="empty">No open positions. Pick a company and place a trade.</div>';
+    const pnl = (v,b) => `<td class="right">${L(() => { const x = v(); return [`${signed(x)} (${pct(x/b,1)})`,col(x)]; })}</td>`;
+    let h = '<table><thead><tr><th>Position</th><th class="right">Entry</th><th class="right">Now</th><th>Risk</th><th class="right">Value</th><th class="right">Unrealized P&amp;L</th><th></th></tr></thead><tbody>';
+    for (const f of S.futs) h += `<tr><td><b class="${f.dir>0?'g':'r'}">${E.CO[f.i].tk} ${E.futName(f)}</b></td><td class="right num">${f.entry.toFixed(2)}</td>
+      <td class="right">${L(() => E.futExit(f).toFixed(2))}</td>
+      <td><span class="r num">Liq ${E.liqPrice(f).toFixed(2)}</span>${f.stop?` <span class="a num">Stop ${f.stop.toFixed(2)}</span>`:''}${L.bar(() => { const h = (E.futEquity(f)/f.margin-.1)/.9; return [h,h<.35?'r':h<.7?'':'g']; })}</td>
+      <td class="right">${L(() => money(E.futEquity(f)))}</td>${pnl(() => E.futEquity(f)-f.margin-f.fee,f.margin+f.fee)}
+      <td class="right">${btn('Stop','stop','f:'+f.id,'sm')} ${btn('Add margin','topup',f.id,'sm')} ${btn('Close','closeF',f.id,'sm')}</td></tr>`;
+    for (const o of S.opts) h += `<tr><td><b class="${o.type==='call'?'g':'r'}">${E.CO[o.i].tk} ${E.optName(o)}</b></td><td class="right num">${(o.cost/o.qty/E.LOT).toFixed(2)}</td>
+      <td class="right">${L(() => E.optBid(o).toFixed(2))}</td>
+      <td class="num"><span class="a">Break-even ${(o.type==='call'?o.k+o.cost/o.qty/E.LOT:o.k-o.cost/o.qty/E.LOT).toFixed(2)}</span><br>${L(() => { const n = E.intrinsic(o.type,E.price(o.i),o.k); return `Intrinsic ${n.toFixed(2)}, time ${Math.max(0,E.optBid(o)-n).toFixed(2)}, ${span(E.optDays(o))} left`; })}</td>
+      <td class="right">${L(() => money(E.optValue(o)))}</td>${pnl(() => E.optValue(o)-o.cost,o.cost)}<td class="right">${btn('Sell','closeO',o.id,'sm')}</td></tr>`;
+    for (const s of S.stocks) h += `<tr><td><b>${E.CO[s.i].tk} ${nf0.format(s.qty)} shares</b></td><td class="right num">${(s.cost/s.qty).toFixed(2)}</td>
+      <td class="right">${L(() => E.price(s.i).toFixed(2))}</td><td>${s.stop?`<span class="a num">Stop ${s.stop.toFixed(2)}</span>`:'<span class="m">No stop-loss</span>'}</td>
+      <td class="right">${L(() => money(E.stockValue(s)))}</td>${pnl(() => E.stockValue(s)-s.cost,s.cost)}
+      <td class="right">${btn('Stop','stop','s:'+s.id,'sm')} ${btn('Sell all','closeS',s.i,'sm')}</td></tr>`;
+    return h+'</tbody></table>';
+  });
+}
+
+/* ---------- News ---------- */
+const tagHtml = n => n.tags.map(([i,d]) => `<span class="mono ${d>0?'g':d<0?'r':'m'}">${E.CO[i].tk}${d>0?' ▲':d<0?' ▼':' ?'}</span>`).join(' &nbsp;');
+function buildMini(){
+  const n = E.S.news;
+  view($('miniNews'), gen+'|'+(n[0]?n[0].id:0), () => n.slice(0,6).map(x => `<div class="news mini"><span>${esc(x.text)}</span><small>${tagHtml(x)}</small></div>`).join(''));
+}
+function buildNews(){
+  const n = E.S.news;
+  view($('newsList'), gen+'|'+(n[0]?n[0].id:0), () => n.slice(0,50).map(x => `<div class="news"><span class="num">${stamp(x.t)}</span><span class="kind">${esc(x.kind)}</span><span>${esc(x.text)}<br><small>${tagHtml(x)}</small></span></div>`).join(''));
+}
+function setWire(n){
+  setText($('wireKind'), n.kind); setText($('wireText'), n.text);
+  if (canAnim && motion('flash')) $('wireText').animate([{opacity:0,transform:'translateY(6px)'},{opacity:1,transform:'none'}],{duration:220});
+}
+
+/* ---------- Portfolio ---------- */
+function buildPortfolio(){
+  const S = E.S, k = E.tierIdx(), t = E.TIERS[k], nx = E.TIERS[k+1];
+  view($('pfSummary'), gen, L => `<h3>Summary</h3><div class="body">`
+    + kv('Net worth',L(() => { const v = snap().net; return [money(v),v<0?'r':'']; }))
+    + kv('Cash wallet',L(() => money(S.cash)))+kv('Bank account',L(() => money(S.bank)))
+    + kv('Stocks',L(() => money(snap().stocks)))+kv('Futures equity',L(() => money(snap().futs)))
+    + kv('Options',L(() => money(snap().opts)))+kv('Cash in street deals',L(() => money(snap().deals)))
+    + kv('Debt',L(() => [money(-snap().debt),snap().debt?'r':'m']))
+    + kv('Unrealized P&amp;L',L(() => [signed(snap().unreal),col(snap().unreal)]))
+    + kv('Realized P&amp;L',L(() => [signed(S.stats.real),col(S.stats.real)]))+'</div>');
+  view($('pfTier'), gen+'|'+k, L => `<h3>Tier: ${t.n}</h3><div class="body"><p>${t.life}</p>
+    ${nx ? `<p class="note">Next: ${nx.n} at ${money(nx.at)} net worth</p>${L.bar(() => [Math.max(0,snap().net)/nx.at,''])}` : '<p class="note">Top of the food chain.</p>'}
+    ${E.TIERS.map((x,i) => `<div class="kv"><span class="${i===k?'a':''}">${x.n}</span><span class="num ${i<=k?'':'m'}">${i<=k?'':money(x.at)+', '}up to ${x.lev}x</span></div>`).join('')}
+    <p class="note">Higher tiers also bring lower transfer fees, better interest, larger loans and, from Shark up, high-roller deals.</p></div>`);
+  buildPositions($('posPortfolio')); drawNet();
+}
+
+/* ---------- Bank ---------- */
+function buildBank(){
+  const S = E.S, l = S.loan, t = E.tier();
+  view($('bkTransfer'), `${gen}|${E.tierIdx()}`, L => `<h3>Move money</h3><div class="body">`
+    + kv('Cash wallet',L(() => money(S.cash)))+kv('Bank account',L(() => money(S.bank)))
+    + input('fMove','Amount ($)','0')
+    + kv('Transfer fee',L(() => { const q = E.transferQuote(parse(form.fMove)); return q.ok ? money(q.fee) : ['-','m']; }))
+    + `<div class="seg">${btn('Deposit to bank','move','cash')}${btn('Withdraw to cash','move','bank')}</div>
+      <div class="seg" style="margin-top:6px">${btn('Deposit all','moveAll','cash','sm')}${btn('Withdraw all','moveAll','bank','sm')}</div>
+      <p class="note">${(t.fee*100).toFixed(1)}% fee each way (50 cent minimum). The bank pays ${(t.apy*100).toFixed(2)}% interest a day and cannot be robbed.</p></div>`);
+  view($('bkLoan'), [gen,!!l,l&&l.def,l&&l.due,l&&l.start,E.loanMax(),E.day()<S.noLoanUntil].join('|'), L => {
+    if (!l) return `<h3>Bank loan</h3><div class="body">`+kv('You can borrow up to',`<span class="num">${E.day()<S.noLoanUntil?'$0':money(E.loanMax())}</span>`)
+      + kv('Interest, compounding daily',L(() => (E.loanRate()*100).toFixed(2)+'% a day'))
+      + input('fLoan','Amount ($)','0')
+      + kv('Payment every 5 days',L(() => { const q = E.loanQuote(parse(form.fLoan)); return q.ok ? money(q.pay) : ['-','m']; }))
+      + kv('Total repaid over 20 days',L(() => { const q = E.loanQuote(parse(form.fLoan)); return q.ok ? money(q.total) : ['-','m']; }))
+      + `<p class="note">${L(() => { const q = E.loanQuote(parse(form.fLoan)); return q.ok ? ['Approved','g'] : [q.err,'a']; })}</p>`
+      + btn('Take loan','loan','','big')+'</div>';
+    return `<h3>Bank loan ${l.def?'<span class="r">In default</span>':''}</h3><div class="body">`
+      + kv('Balance',L(() => S.loan ? [money(S.loan.bal),'r'] : '-'))
+      + kv('Interest',L(() => S.loan ? (S.loan.rate*100).toFixed(2)+'% a day' : '-'))
+      + kv('Next payment',L(() => S.loan ? money(E.loanDue(S.loan)) : '-'))
+      + kv('Due in',L(() => { if (!S.loan) return '-'; const d = S.loan.due-S.tick/E.TPD; return [span(d),d<1?'r':d<2?'a':'']; }))
+      + kv('Final deadline',`<span class="num">Day ${l.start+E.TERM+1}</span>`)
+      + kv('Missed in a row',L(() => S.loan ? [String(S.loan.missed),S.loan.missed?'r':'m'] : '-'))
+      + input('fPay','Pay ($)','0')
+      + `<div class="seg">${btn('Pay from bank','pay','bank')}${btn('Pay from cash','pay','cash')}${btn('Pay it all off','payAll')}</div>
+      <label class="set"><span>Pay automatically from bank when due</span><input type="checkbox" data-act="autopay" ${S.autopay?'checked':''}></label>
+      <p class="note">Miss one payment: late fee, higher rate, lower credit score. Miss two in a row: the bank seizes your account and positions.</p></div>`;
+  });
+  view($('bkCredit'), gen, L => `<h3>Credit score</h3><div class="body">`
+    + kv('Score (300 to 850)',L(() => { const c = S.credit; return [String(Math.round(c)),c>=650?'g':c>=500?'a':'r']; }))
+    + L.bar(() => [(S.credit-300)/550,S.credit>=650?'g':S.credit>=500?'':'r'])
+    + `<p class="note">On-time payments raise it, which means bigger loans at lower rates. Below 420 the bank stops lending and only the street will.</p>
+    <h3 style="margin:18px 0 6px">Bankruptcy</h3><p class="m">Only possible with a net worth below zero. Wipes every debt, but takes everything you own, your credit score and your tier. You keep $500.</p>
+    ${btn('File for bankruptcy','bankrupt','','big')}</div>`);
+}
+
+/* ---------- Street ---------- */
+function buildStreet(){
+  const S = E.S;
+  view($('stRisk'), gen, L => `<h3>On the street</h3><div class="body">`+kv('Cash on you',L(() => money(S.cash)))
+    + kv('Chance of losing some today',L(() => { const p = E.riskPerDay(); return [(p*100).toFixed(0)+'%',p>.2?'r':p>.05?'a':'g']; }))
+    + L.bar(() => { const p = E.riskPerDay(); return [p/.5,p>.2?'r':p>.05?'':'g']; })
+    + kv('Police heat',L(() => [Math.round(S.heat)+' / 100',S.heat>50?'r':S.heat>20?'a':'m']))
+    + `<p class="note">${L(() => E.inGrace() ? [`Laying low: no robberies or seizures for ${span((S.graceUntil-S.tick)/E.TPD)}`,'g'] : ['Your first $1,000 is always safe. Above that, more cash means more risk.','m'])}</p>
+    <div class="seg" style="margin-top:10px">${btn('Do an odd job','job')}${btn('Bribe the police','bribe')}</div>
+    <p class="note">Odd jobs pay $40 to $120 once a day if you own less than ${money(E.JOB_LIMIT)}. A bribe costs ${L(() => money(E.bribeCost()))} and cuts heat by 50.</p></div>`);
+  view($('stShark'), [gen,!!S.shark,E.tierIdx()].join('|'), L => S.shark
+    ? `<h3>Loan shark <span class="r">Cash only</span></h3><div class="body">`+kv('You owe',L(() => S.shark ? [money(S.shark.bal),'r'] : '-'))
+      + kv('They visit in',L(() => { if (!S.shark) return '-'; const d = S.shark.due-S.tick/E.TPD; return [span(d),d<2?'r':'a']; }))
+      + input('fSharkPay','Pay ($)','0')+`<div class="seg">${btn('Pay','sharkPay')}${btn('Pay it all off','sharkAll')}</div></div>`
+    : `<h3>Loan shark</h3><div class="body"><p>No credit check. Up to ${money(E.tier().shark)} in cash.</p>`+input('fShark','Amount ($)','0')+btn('Borrow from the shark','shark','','big')
+      + `<p class="note">6% interest a day, all due in 7 days. If you are late they take all your cash and half your bank account, then add 15%.</p></div>`);
+  view($('stDeals'), [gen,...S.offers.map(o => o.id),'/',...S.deals.map(d => d.id)].join('|'), L => `<h3>Street deals <span class="m">new every day</span></h3>`
+    + S.deals.map(d => `<div class="offer"><div class="top"><b class="a">${esc(d.name)}</b><span class="num">${money(d.stake)} in</span></div><p>Finishes in ${L(() => span((d.end-S.tick)/E.TPD))}. Pays ${money(d.stake*d.mult)} if it works.</p></div>`).join('')
+    + (S.offers.map(o => `<div class="offer"><div class="top"><b>${esc(o.name)}${o.hr?' <span class="a">High roller</span>':''}</b>${btn('Put in '+money(o.stake),'deal',o.id,'sm')}</div>
+      <p>${esc(o.text)}</p><p><span class="num g">Pays ${money(o.stake*o.mult)}</span>, <span class="num">${Math.round(o.p*100)}% chance</span>, ${span(o.days)}${o.heat>9?`, <span class="a">heat +${o.heat}</span>`:''}</p></div>`).join('') || '<div class="empty">No more offers today.</div>'));
+  view($('stTips'), [gen,E.tierIdx(),...S.tips.map(t => t.id+t.done),...S.tipAt.map(t => t>S.tick)].join('|'), L => `<h3>Insider tips <span class="m">cash only</span></h3>`
+    + E.TIPSTERS.map((t,k) => `<div class="offer"><div class="top"><b>${t.n}</b>${btn(S.tipAt[k]>S.tick?'Nothing new':'Buy for '+money(E.tipPrice(k)),'tip',k,'sm',S.tipAt[k]>S.tick)}</div><p>${t.text} ${S.tipAt[k]>S.tick?L(() => `Back in ${span((S.tipAt[k]-S.tick)/E.TPD)}.`):''}</p></div>`).join('')
+    + `<div class="phead">Tips you bought</div>`
+    + (S.tips.map(t => `<div class="offer"><b class="mono">${E.CO[t.i].tk} <span class="${t.dir>0?'g':'r'}">${t.dir>0?'going up ▲':'going down ▼'}</span></b><p>${esc(t.src)}, ${stamp(t.t)}: ${{true:'<span class="g">It was true</span>',trap:'<span class="r">It was a trap</span>',dud:'<span class="a">Nothing happened</span>'}[t.done]||'should happen within about a day'}</p></div>`).join('')
+      || '<div class="empty">None yet. Some tips are fake and some are traps.</div>'));
+}
+
+/* ---------- Ledger ---------- */
+function buildLedger(){
+  const S = E.S, st = S.stats, head = S.ledger[0];
+  const sig = [gen,S.ledger.length,head&&head.t,head&&head.text,S.uid,st.wins,st.losses,st.comebacks.length].join('|');
+  const n = st.wins+st.losses;
+  const list = (title,rows,none) => `<div class="panel"><h3>${title}</h3>${rows.length ? `<div class="scroll"><table><tbody>${rows.join('')}</tbody></table></div>` : `<div class="empty">${none}</div>`}</div>`;
+  const row = r => `<tr><td><b class="mono">${esc(r.tk)}</b> ${esc(r.label)}<br><span class="m">${stamp(r.t)}</span></td><td class="right num ${col(r.pnl)}">${signed(r.pnl)}<br>${pct(r.pct,0)}</td></tr>`;
+  view($('ldSummary'), sig, () => `<div class="panel"><h3>P&amp;L summary</h3><div class="body">`
+    + [['Realized P&amp;L',signed(st.real),col(st.real)],['Trades closed',nf0.format(n),''],['Win rate',n?(st.wins/n*100).toFixed(0)+'%':'-',''],['Liquidations',nf0.format(st.liqs),st.liqs?'r':'m'],['Fees paid',money(st.fees),'m'],['Loan interest paid',money(st.interest),'m'],['Best net worth',money(S.peak),'g']].map(([a,b,c]) => kv(a,`<span class="num ${c}">${b}</span>`)).join('')+'</div></div>'
+    + list('Biggest wins',st.best.map(row),'Your first profitable trade goes here.')
+    + list('Worst liquidations',st.liqList.map(row),'None. Keep it that way.')
+    + list('Loan comebacks',st.comebacks.map(c => `<tr><td><b>${esc(c.who)}</b> ${money(c.principal)}<br><span class="m">Cleared in ${c.days} days for ${money(c.paid)}</span></td><td class="right num"><span class="m">${money(c.from)}</span><br><span class="${col(c.to-c.from)}">${money(c.to)}</span></td></tr>`),'Pay off a loan to record a comeback.'));
+  const rows = S.ledger.filter(x => ui.filter==='All' || x.cat===ui.filter).slice(0,100);
+  view($('ldTable'), sig+ui.filter, () => `<div class="phead">History <div class="seg">${['All','Trade','Bank','Street'].map(f => btn(f==='Trade'?'Trades':f,'filter',f,'sm '+(ui.filter===f?'on':''))).join('')}</div></div>`
+    + (rows.length ? `<div class="scroll"><table><thead><tr><th>Time</th><th>Type</th><th>What happened</th><th class="right">Amount</th></tr></thead><tbody>${rows.map(r => `<tr><td class="num m">${stamp(r.t)}</td><td class="m">${esc(r.cat)}</td><td class="wrap">${esc(r.text)}</td><td class="right num ${r.amt===null?'m':col(r.amt)}">${r.amt===null?'':signed(r.amt)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">Nothing here yet.</div>'));
+}
+
+/* ---------- Render the visible tab only ---------- */
+const TABS = {
+  market(){ buildWatch(); buildChartHead(); buildTicket(); buildPositions($('posMarket')); buildMini(); drawSparks(); },
+  portfolio:buildPortfolio, news:buildNews, bank:buildBank, street:buildStreet, ledger:buildLedger,
+};
+function render(){
+  const S = E.S;
+  setText($('clock'), `${stamp(S.tick)}  ${E.tier().n}`);
+  const d = snap().net-S.dayNet;
+  setText($('hDay'), signed(d)+' today'); setCls($('hDay'), 'num '+col(d));
+  setCls($('hNet'), 'num '+(snap().net<0?'r':'')); setCls($('hDebt'), 'num '+(snap().debt?'r':'m'));
+  TABS[ui.tab]();
+}
+function showTab(t){
+  if (!TABS[t]) return;
+  ui.tab = t;
+  for (const k in TABS) $('t-'+k).hidden = k !== t;
+  document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.v===t));
+  chartKey = nwKey = sparkKey = ''; if (t==='market') fit(chart);
+  dirty = true;
+}
+function setSpeed(v){
+  speed = [0,1,5,20].includes(v) ? v : 1;
+  document.querySelectorAll('#speeds button').forEach(b => b.classList.toggle('on', +b.dataset.v===speed));
+}
+
+/* ---------- Modals (the simulation stops while one is open) ---------- */
+let backFocus = null;
+function modal(title, html, acts){
+  if (!modalOpen) backFocus = document.activeElement;
+  modalOpen = true;
+  $('modal').innerHTML = `<h2>${title}</h2><div class="body">${html}</div><div class="acts">${acts}</div>`;
+  $('modal').querySelectorAll('input[type=text][id]').forEach(i => { i.value = form[i.id]||''; });
+  $('shade').hidden = false;
+  const f = $('modal').querySelector('input[type=text]') || $('modal').querySelector('.acts button');
+  if (f) f.focus({preventScroll:true});
+}
+function closeModal(){ modalOpen = false; $('shade').hidden = true; if (backFocus && backFocus.isConnected) backFocus.focus(); dirty = true; }
+function settingsModal(){
+  const box = (k,label,note) => `<label class="set"><span>${label}${note?`<small>${note}</small>`:''}</span><input type="checkbox" data-act="opt" data-v="${k}" ${cfg[k]?'checked':''}></label>`;
+  modal('Settings', `<div class="field"><label>Graphics preset${isCustom()?' (customized)':''}</label><div class="seg">
+    ${Object.keys(PRESETS).map(p => btn(PRESET_NAMES[p],'preset',p,cfg.preset===p?'on':'')).join('')}</div>
+    <p class="note">Low is for battery saving and integrated graphics. High is for dedicated GPUs.</p></div>
+    <div class="field"><label>Chart frame rate cap (never affects game maths)</label><div class="seg">${[15,30,60].map(f => btn(f+' FPS','fps',f,cfg.fps===f?'on':'')).join('')}</div></div>
+    ${box('blur','Glass blur','Heavy on integrated graphics')}${box('glow','Glow and shadows')}${box('flash','Flashes and particles')}
+    ${box('shake','Screen shake')}${box('roll','Rolling numbers and smooth chart')}${box('calm','Reduce motion','Turns off all movement above')}
+    ${box('showFps','Show FPS and frame time')}${box('sound','Sound')}
+    <label class="set"><span>Volume</span><input type="range" min="0" max="1" step="0.05" value="${cfg.vol}" data-act="vol"></label>`,
+    btn('Reset game','resetAsk','','sell')+btn('Done','closeModal','','on'));
+}
+function helpModal(){
+  modal('Welcome to Dead Cat Bounce', `<p>You have $2,000 in cash and $8,000 in the bank. Turn it into a fortune, or into a very bad week.</p>
+    <p><b>Bank money</b> is safe and is what you trade with. <b>Cash</b> buys tips and street deals, but carrying more than $1,000 gets you noticed.</p>
+    <p><b>News moves prices.</b> Chatter sometimes comes first, and rumors are often wrong.</p>
+    <p><b>Futures</b> multiply gains and losses. If a position is liquidated you lose its margin and fees, never more. If you go broke, the bank or the loan shark will help. At a price.</p>
+    <p class="m">Space bar pauses. The game saves itself and stops while this tab is hidden. If it feels slow, pick the Low preset in Settings.</p>`, btn('Start trading','closeModal','','on'));
+}
+
+/* ---------- Actions ---------- */
+const done = (r, okTitle, okText='', cls='g') => {
+  if (!r.ok){ toast(r.err,'','a'); sfx('alert'); } else if (okTitle) toast(okTitle, okText, cls);
+  return r.ok;
+};
+const clear = (...ids) => ids.forEach(id => { form[id] = ''; if ($(id)) $(id).value = ''; });
+const A = {
+  tab:showTab, speed:v => setSpeed(+v), settings:settingsModal, closeModal,
+  mute(){ cfg.sound = !cfg.sound; applySettings(); },
+  sel(v){ ui.sel = +v; clear('fQty','fStop','fCon'); }, ctype(v){ ui.candles = v==='1'; },
+  mode(v){ ui.mode = v; clear('fStop'); }, side(v){ ui.side = v; }, dir(v){ ui.dir = +v; }, lev(v){ ui.lev = +v; }, type(v){ ui.type = v; }, exp(v){ ui.exp = +v; }, k(v){ ui.k = +v; },
+  quick(v){ quickFill(+v); }, trade(){ if (done(doTrade())) sfx('click'); },
+  closeF(v){ done(E.closeFut(+v)); }, closeO(v){ done(E.closeOpt(+v)); },
+  closeS(v){ const h = E.S.stocks.find(s => s.i===+v); if (h) done(E.sellStock(+v,h.qty)); },
+  stop(v){
+    const [k,id] = v.split(':'), pos = (k==='s'?E.S.stocks:E.S.futs).find(x => x.id===+id);
+    if (!pos) return;
+    form.fNewStop = pos.stop ? pos.stop.toFixed(2) : '';
+    modal('Stop-loss for '+E.CO[pos.i].tk, `<p>Closes the position automatically if the price reaches your stop. A sudden jump can fill at a worse price.</p>${input('fNewStop','Stop price ($), empty to remove','off')}<p class="note">Price now: <span class="num">$${E.price(pos.i).toFixed(2)}</span></p>`, btn('Cancel','closeModal')+btn('Save stop','stopSave',v,'on'));
+  },
+  stopSave(v){ const [k,id] = v.split(':'); if (done(E.setStop(k,+id,parse(form.fNewStop)),'Stop-loss updated','','')) closeModal(); },
+  topup(v){
+    const f = E.S.futs.find(x => x.id===+v); if (!f) return;
+    modal('Add margin to '+E.CO[f.i].tk, `<p>Add <b class="num">${money(f.margin/2)}</b> to push the liquidation price further away. You can lose this money too.</p><p class="m">Paying from your cash wallet costs 2% extra.</p>`,
+      btn('Cancel','closeModal')+btn('Pay from cash','topupGo',v+':cash')+btn('Pay from bank','topupGo',v+':bank','on'));
+  },
+  topupGo(v){ const [id,acct] = v.split(':'); if (done(E.topUp(+id,acct),'Margin added','','')) closeModal(); },
+  move(v){ if (done(E.transfer(v,parse(form.fMove)),v==='cash'?'Deposited':'Withdrawn','','')) { clear('fMove'); sfx('click'); } },
+  moveAll(v){ if (done(E.transfer(v,E.S[v]),v==='cash'?'Deposited':'Withdrawn','','')) sfx('click'); },
+  loan(){ const r = E.takeLoan(parse(form.fLoan)); if (done(r,'Loan approved',r.ok?`${money(r.amt)} is in your bank account. First payment in 5 days.`:'','a')) { clear('fLoan'); sfx('click'); } },
+  pay(v){ if (done(E.payLoan(parse(form.fPay),v),'Loan payment made','','')) clear('fPay'); },
+  payAll(){ if (E.S.loan) done(E.payLoan(E.S.loan.bal+1,'bank')); },
+  autopay(v,el){ E.S.autopay = el.checked; },
+  bankrupt(){ modal('File for bankruptcy?','<p>You lose every position, all money, your tier and your credit score. All debts are wiped and you keep $500.</p>',btn('Cancel','closeModal')+btn('File for bankruptcy','bankruptGo','','sell')); },
+  bankruptGo(){ closeModal(); done(E.bankrupt()); },
+  job(){ const r = E.oddJob(); if (done(r,'Odd job done',r.ok?`You earned ${money(r.pay)} in cash.`:'')) sfx('cash'); },
+  bribe(){ done(E.bribe(),'They saw nothing','Heat reduced.',''); },
+  deal(v){ if (done(E.takeDeal(+v),'You are in','Now you wait.','a')) sfx('click'); },
+  tip(v){ const r = E.buyTip(+v); if (done(r,r.ok?`${E.CO[r.tip.i].tk} is about to go ${r.tip.dir>0?'up':'down'}`:'','That is the word. Believe it if you like.','a')) sfx('click'); },
+  shark(){ if (done(E.takeShark(parse(form.fShark)),'Cash in hand','Seven days. Do not be late.','a')) { clear('fShark'); sfx('click'); } },
+  sharkPay(){ if (done(E.payShark(parse(form.fSharkPay)),'Paid the shark','','')) clear('fSharkPay'); },
+  sharkAll(){ if (E.S.shark) done(E.payShark(E.S.shark.bal+1)); },
+  filter(v){ ui.filter = v; },
+  preset(v){ cfg = {...cfg, ...PRESETS[v], preset:v}; applySettings(); settingsModal(); },
+  fps(v){ cfg.fps = +v; applySettings(); settingsModal(); },
+  opt(v,el){ cfg[v] = el.checked; applySettings(); },
+  vol(v,el){ cfg.vol = +el.value; applySettings(); sfx('click'); },
+  go(v){ closeModal(); showTab(v); },
+  resetAsk(){ modal('Reset game?','<p>This deletes your save and starts over with $10,000. It cannot be undone.</p>',btn('Cancel','closeModal')+btn('Delete save and restart','resetGo','','sell')); },
+  resetGo(){ E.newGame(); started(); closeModal(); save(); toast('New game started'); },
+};
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-act]');
+  if (!b || b.disabled || b.tagName==='INPUT') return;
+  A[b.dataset.act](b.dataset.v, b);
+  pointerDown = false; dirty = true;                // show the result on the next frame
+});
+document.addEventListener('change', e => { const b = e.target; if (b.dataset.act && A[b.dataset.act]) A[b.dataset.act](b.dataset.v, b); });
+document.addEventListener('input', e => { if (e.target.id && e.target.type==='text'){ form[e.target.id] = e.target.value; dirty = true; } });
+document.addEventListener('keydown', e => {
+  if (e.key==='Escape' && modalOpen) return closeModal();
+  if (e.key==='Tab' && modalOpen){                  // keep focus inside the dialog
+    const f = [...$('modal').querySelectorAll('button,input')], i = f.indexOf(document.activeElement);
+    if (e.shiftKey ? i<=0 : i===f.length-1){ e.preventDefault(); f[e.shiftKey?f.length-1:0].focus(); }
+    return;
+  }
+  if (e.code==='Space' && !modalOpen && !/INPUT|BUTTON/.test(e.target.tagName)){ e.preventDefault(); setSpeed(speed ? 0 : lastSpeed); }
+  if (speed) lastSpeed = speed;
+});
+let lastSpeed = 1;
+
+/* ---------- Reactions to engine events ---------- */
+E.on((type,d) => {
+  if (type==='news') setWire(d);
+  else if (type==='trade'){
+    saveSoon();
+    if (d.reason==='liquidated'){
+      toast('Liquidated', `${d.tk} ${d.label}: ${signed(d.pnl)}`, 'r'); banner('Liquidated', signed(d.pnl), 'r'); sfx('liq'); shake(d.big?16:8);
+    } else if (d.pnl > 0){
+      toast(signed(d.pnl), `${d.tk} ${d.label} ${d.reason} (${pct(d.pct,1)})`, 'g'); sfx(d.big?'big':'cash');
+      if (d.big){ banner(signed(d.pnl), `${d.tk} ${d.label}`, 'g'); shake(9); burst(); }
+    } else { toast(signed(d.pnl), `${d.tk} ${d.label} ${d.reason}`, 'r'); sfx('loss'); if (d.big) shake(11); }
+  }
+  else if (type==='open') saveSoon();
+  else if (type==='deal'){ toast(d.win?signed(d.pnl):'Deal went bad', d.name+(d.win?' paid out in cash':`: you lost ${money(-d.pnl)}`), d.win?'g':'r'); sfx(d.win?'cash':'loss'); }
+  else if (type==='tip') toast({true:'The tip was true',trap:'The tip was a trap',dud:'The tip was a dud'}[d.done], `${d.src} on ${E.CO[d.i].tk}`, d.done==='true'?'g':d.done==='trap'?'r':'a');
+  else if (type==='robbed'){ toast(d.title,d.text,'r'); sfx('alert'); shake(9); }
+  else if (type==='warn'){ toast(d.title,d.text,'a'); sfx('alert'); }
+  else if (type==='info') toast(d.title,d.text);
+  else if (type==='seized'){ modal('Assets seized',`<p>${esc(d.text)}</p>`,btn('Go to the bank','go','bank','on')); sfx('liq'); shake(14); }
+  else if (type==='debtfree'){ toast(`${d.who} debt cleared`, `${money(d.principal)} repaid in ${d.days} days. Net worth went from ${money(d.from)} to ${money(d.to)}.`, 'g'); banner('Debt free', `${money(d.paid)} repaid`, 'g'); sfx('big'); burst(); saveSoon(); }
+  else if (type==='milestone'){ toast('Milestone reached', `Your net worth passed ${money(d.at)}`, 'g'); banner(money(d.at),'Net worth milestone','g'); sfx('big'); burst(); }
+  else if (type==='tier') toast('New tier: '+d.n, `${d.life}. Leverage up to ${d.lev}x.`, 'a');
+  else if (type==='wiped'){
+    modal('You are wiped out','<p>There is almost nothing left. This is not the end, it is the middle.</p><p>Borrow from the bank while your credit is still good. If they refuse, the loan shark never does. Odd jobs on the street pay a little too.</p>', btn('Visit the street','go','street')+btn('Go to the bank','go','bank','on'));
+    sfx('liq'); shake(16);
+  }
+});
+
+/* ---------- Saving ---------- */
+let saveTimer = 0, saveWarned = false;
+function save(){
+  clearTimeout(saveTimer); saveTimer = 0;
+  if (!store.set(SAVE_KEY, E.save()) && !saveWarned){ saveWarned = true; toast('Progress cannot be saved','Your browser is blocking storage for this page.','a'); }
+}
+function saveSoon(){ if (!saveTimer) saveTimer = setTimeout(save, 1200); }
+setInterval(() => { if (!document.hidden && speed && !modalOpen) save(); }, 15000);
+document.addEventListener('visibilitychange', () => { if (document.hidden) save(); });
+addEventListener('pagehide', save);
+
+/* ---------- Heartbeat: high leverage that is getting close to liquidation ---------- */
+let beatAt = 0, dangerOn = false;
+function heartbeat(now){
+  let worst = 1;
+  for (const f of E.S.futs) if (f.lev >= 10) worst = Math.min(worst, (E.futEquity(f)/f.margin-.1)/.9);
+  const live = worst < .6 && speed > 0 && !modalOpen;
+  if (live && now-beatAt > 420+worst*1100){
+    beatAt = now; sfx('heart');
+    if (canAnim && motion('flash')) $('danger').animate([{opacity:.75*(1-worst)},{opacity:0}],{duration:420});
+  }
+}
+
+/* ---------- Main loops ----------
+   Simulation: fixed 250 ms steps scaled by speed, on its own timer.
+   Drawing:    requestAnimationFrame, capped by the settings. */
+const STEP = 60000/E.TPD;                           // one day = 60 s at 1x
+let simLast = performance.now(), simAcc = 0;
+setInterval(() => {
+  const now = performance.now(), dt = Math.min(500, now-simLast);
+  simLast = now;
+  if (document.hidden || modalOpen || !speed) return;
+  simAcc += dt*speed;
+  while (simAcc >= STEP && !modalOpen){ simAcc -= STEP; E.tick(); }
+  if (modalOpen) simAcc = 0;
+}, 50);
+
+let nextFrame = 0, uiAt = 0, fpsN = 0, fpsAt = 0, fpsWork = 0;
+function frame(now){
+  requestAnimationFrame(frame);
+  if (now < nextFrame-2) return;
+  const gap = 1000/cfg.fps;
+  nextFrame = now-nextFrame > gap ? now+gap : nextFrame+gap;
+  const t0 = performance.now();
+  if (dirty || now-uiAt >= 1000/cfg.hz){ uiAt = now; dirty = false; render(); }
+  rollNumbers(now);
+  if (ui.tab==='market') drawChart();
+  heartbeat(now);
+  if (cfg.showFps){
+    fpsN++; fpsWork += performance.now()-t0;
+    if (now-fpsAt >= 500){
+      const fps = fpsN*1000/(now-fpsAt);
+      setText($('fps'), `${fps.toFixed(0)} FPS  ${(1000/fps).toFixed(1)} ms/frame  ${(fpsWork/fpsN).toFixed(1)} ms work`);
+      fpsAt = now; fpsN = 0; fpsWork = 0;
+    }
+  }
+}
+
+/* ---------- Start ---------- */
+function started(){
+  gen++; dirty = true; simAcc = 0;
+  for (const id in rollers) rollers[id].cur = rollers[id].seen = null;
+  for (const k in form) form[k] = '';
+  ui.lev = Math.min(ui.lev, E.tier().lev);
+  if (E.S.news[0]) setWire(E.S.news[0]);
+}
+const saved = store.get(SAVE_KEY), loaded = saved && E.load(saved);
+if (!loaded) E.newGame();
+started(); setSpeed(1); showTab('market'); applySettings();
+if (!loaded) helpModal(); else toast('Welcome back','Your game continues where you left it.');
+if (saved && !loaded) toast('Save could not be read','It was damaged, so a new game was started.','a');
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
