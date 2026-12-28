@@ -15,7 +15,8 @@
                 so the Low preset never pays for them.
     2. HTML     Static shell. Panel contents are filled in by the UI script.
     3. ENGINE   Pure game logic: no DOM, no timers. One call to tick() = 6 game minutes.
-    4. UI       Rendering, sound, settings, input, autosave and the main loops.
+    4. AUTOPILOT  Optional bot that trades through the same Engine calls as the buttons.
+    5. UI       Rendering, sound, settings, input, autosave and the main loops.
 
   The simulation runs on a fixed step, separate from drawing, so the maths is
   identical at 15, 30 or 60 FPS.
@@ -60,6 +61,10 @@ nav button.on{color:var(--text);border-color:var(--amber)}
 #wire{display:flex;gap:10px;align-items:center;padding:6px 16px;background:#0a0e13;border-bottom:1px solid var(--line);font-size:13px;min-height:33px}
 #wire b{color:var(--amber);font-weight:600}
 #wireText{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#botBar{display:flex;gap:12px;align-items:center;padding:5px 16px;background:#171207;border-bottom:1px solid var(--amber);font-size:13px}
+#botBar b{color:var(--amber)}
+#botText{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#botFeed{max-height:230px;overflow:auto}
 main{flex:1;min-height:0;position:relative}
 .tab{position:absolute;inset:0;overflow:auto;padding:12px}
 
@@ -215,6 +220,7 @@ td.wrap{white-space:normal;min-width:220px}
     <div class="stat"><i class="flash"></i><label>Bank account</label><span class="num" id="hBank"></span></div>
     <div class="stat"><i class="flash"></i><label>Debt</label><span class="num" id="hDebt"></span></div>
     <div class="tools">
+      <button class="btn sm" data-act="bot" id="botBtn" aria-pressed="false" title="Let the computer play this save">Autopilot off</button>
       <button class="btn sm" data-act="mute" id="muteBtn">Sound on</button>
       <button class="btn sm" data-act="settings">Settings</button>
     </div>
@@ -228,6 +234,7 @@ td.wrap{white-space:normal;min-width:220px}
     <button data-act="tab" data-v="ledger">Ledger</button>
   </nav>
   <div id="wire"><b id="wireKind"></b><span id="wireText"></span></div>
+  <div id="botBar" hidden><b>Autopilot</b><span id="botText"></span><span id="botPnl"></span></div>
   <main>
     <section class="tab" id="t-market">
       <div class="panel" id="watchCol"><h3>Watchlist <span class="m">today</span></h3><div id="watch"></div></div>
@@ -236,6 +243,7 @@ td.wrap{white-space:normal;min-width:220px}
         <div class="panel"><h3>Open positions</h3><div id="posMarket" class="scroll"></div></div>
       </div>
       <div class="stack" id="ticketCol">
+        <div class="panel" id="botPanel" hidden><h3>Autopilot log <button class="btn sm" data-act="botUndoAsk">Undo autopilot</button></h3><div id="botFeed"></div></div>
         <div class="panel" id="ticket"></div>
         <div class="panel"><h3>Latest headlines</h3><div id="miniNews"></div></div>
       </div>
@@ -1118,6 +1126,193 @@ const Engine = (() => {
 
 <script>
 /* =====================================================================
+   AUTOPILOT - plays the game through the same Engine calls as the buttons.
+   It only uses what a player can see: prices, headlines and tips. It never
+   reads fair value (a.f), the event queue (S.events) or a tip's outcome early.
+   Ideas it trades, always with 5x futures:
+     * Rumors are denied half the time, so bet against the jump.
+     * Real news often moves the price too far or not far enough.
+     * Chatter is right slightly more often than wrong.
+     * Paid tips, but only when the position is big enough to cover the price.
+   Bet size grows with the edge and shrinks with the risk.
+   ===================================================================== */
+const Autopilot = (() => {
+  'use strict';
+  const E = Engine, LEV = 5, FEE = .0004, DEPTH = 5e6;
+  const P = {kelly:.4, perTrade:1.2, gross:3, minEdge:.003, tips:true};
+  let plans = [], feed = [], inbox = [], prev = null, tipSeen = {}, startNet = 0, startTick = 0;
+
+  const usd = v => '$'+Math.round(v).toLocaleString('en-US');
+  const clamp = (v,a,b) => Math.min(b, Math.max(a, v));
+  const fut = p => E.S.futs.find(f => f.id===p.id);
+  const say = (text, i=-1) => { feed.unshift({t:E.S.tick, text, i}); if (feed.length > 30) feed.length = 30; };
+  const side = d => d > 0 ? 'Buying' : 'Shorting';
+
+  // How big each kind of headline usually is, as a fraction of the price.
+  const SIZE = {Company:[.03,.11], Earnings:[.04,.12], Regulation:[.03,.08], Rumor:[.03,.09], Debunked:[.03,.09]};
+  const WORLD = {War:[.04,.06,.01,.10,.05], Pandemic:[.02,.08,.11,.02,.08], Economy:[.04,.03,.025,.015,.035]};
+  function usualSize(kind, i){
+    if (SIZE[kind]) return SIZE[kind];
+    const m = WORLD[kind];
+    return m ? [m[E.CO[i].sec]*.6, m[E.CO[i].sec]*1.3] : null;
+  }
+  // The first jump is 55% to 130% of the real move. Average real move given the jump:
+  function realMove(jump, [lo,hi]){
+    const a = Math.max(lo, jump/1.3), b = Math.min(hi, jump/.55);
+    return b-a < 1e-4 ? clamp(jump,lo,hi) : (b-a)/Math.log(b/a);
+  }
+  function dayVar(i){
+    const v = .72*E.CO[i].vol*E.S.a[i].vm*E.S.regime;
+    return v*v + .0016;                               // plain noise plus surprise news
+  }
+
+  // Money the bot must not trade with: the next loan payment.
+  const reserve = () => E.S.loan ? E.loanDue(E.S.loan)*1.02 : 0;
+  function sizeFor(i, edge, days){
+    const S = E.S, net = E.netWorth(), hs = E.CO[i].hs, exp = E.exposure(i);
+    const left = edge - 2*(hs*(1+exp/DEPTH)+FEE);
+    if (left < P.minEdge || net <= 0) return 0;
+    const gross = S.futs.reduce((t,f) => t+f.qty*E.price(f.i), 0);
+    return Math.max(0, Math.min(
+      P.kelly*left/(dayVar(i)*days)*net,
+      P.perTrade*net,
+      P.gross*net - gross,
+      left/(2*hs)*DEPTH/2,                            // bigger orders cost more than they earn
+      (S.bank-reserve())*.98/(1/LEV+FEE)));
+  }
+  function open(kind, i, dir, edge, days, why, extra={}){
+    const n = sizeFor(i, edge, days), margin = Math.floor(n/LEV*100)/100;
+    if (margin < 10 || E.S.futs.length >= 12) return false;
+    const r = E.openFut(i, dir, LEV, margin, 0);
+    if (!r.ok) return false;
+    const id = E.S.futs[E.S.futs.length-1].id;
+    plans.push({id, kind, i, dir, until:E.S.tick+Math.round(days*E.TPD), n, ...extra});
+    say(`${side(dir)} ${E.CO[i].tk} with ${usd(margin)}: ${why}`, i);
+    return true;
+  }
+  function close(p, why){
+    const f = fut(p);
+    plans = plans.filter(x => x !== p);
+    if (!f) return;
+    const pnl = E.futPnl(f);
+    E.closeFut(f.id);
+    say(`Closed ${E.CO[p.i].tk} at ${pnl<0?'-':'+'}${usd(Math.abs(pnl))}: ${why}`, p.i);
+  }
+
+  function react(n){
+    if (n.kind==='Chatter'){
+      const i = n.tags[0] ? n.tags[0][0] : -1;
+      if (i < 0 || plans.some(p => p.i===i)) return;
+      open('chatter', i, /brewing|accumulation|bullish/.test(n.text) ? 1 : -1, .011, .8, 'chatter is right a bit more often than wrong');
+      return;
+    }
+    for (const [i,d] of n.tags){
+      const range = d && usualSize(n.kind,i);
+      if (!range) continue;
+      plans.filter(p => p.i===i && p.kind!=='tip').forEach(p => close(p,'new headline'));
+      const jump = d*Math.log(E.price(i)/prev[i]);
+      if (jump <= 0) continue;
+      const real = realMove(jump, range);
+      if (n.kind==='Rumor'){
+        const edge = jump-real/2;
+        if (edge > 0) open('rumor', i, -d, edge, 1.2, `betting the ${d>0?'good':'bad'} rumor gets denied`);
+      } else {
+        const gap = real-jump;
+        open('news', i, gap>0?d:-d, Math.abs(gap), .5, gap>0 ? 'the price has not fully reacted to the news' : 'the price overreacted to the news');
+      }
+    }
+  }
+
+  const TIP_EDGE = [.24,.39,.54];                     // chance true minus chance trap
+  function shopTips(){
+    const S = E.S;
+    for (let k=2;k>=0;k--){
+      if (S.tick < S.tipAt[k] || S.futs.length >= 11) continue;
+      const cost = E.tipPrice(k), edge = TIP_EDGE[k]*.08;
+      const n = Math.min(...[1,2,5,8].map(i => sizeFor(i, edge, 1.4)));
+      if (n*(edge-.003) < cost*1.5 || cost > E.netWorth()*.08) continue;
+      if (S.cash < cost){
+        const need = Math.ceil((cost-S.cash)/(1-E.tier().fee))+1;
+        if (S.bank-reserve() < need+n/LEV || !E.transfer('bank', Math.max(5,need)).ok) continue;
+      }
+      const r = E.buyTip(k);
+      if (!r.ok) continue;
+      const t = r.tip;
+      say(`Paid ${usd(cost)} for a tip: ${E.CO[t.i].tk} is going ${t.dir>0?'up':'down'}`, t.i);
+      open('tip', t.i, t.dir, edge, 1.4, `following the ${t.src.toLowerCase()}`, {tip:t.id});
+      return;
+    }
+  }
+
+  function chores(){
+    const S = E.S;
+    if (S.shark){
+      const owe = S.shark.bal+.01;
+      if (S.cash < owe && S.bank > (owe-S.cash)*1.02+5) E.transfer('bank', Math.max(5,(owe-S.cash)/(1-E.tier().fee)+1));
+      if (S.cash >= owe && E.payShark(owe).ok) say('Paid off the loan shark');
+    }
+    if (S.loan){
+      const due = E.loanDue(S.loan);
+      if (S.bank > S.loan.bal*2 && E.payLoan(S.loan.bal+1,'bank').ok) say('Paid off the bank loan early');
+      else if (due > 0 && S.loan.due-E.day() <= 1){
+        while (S.bank < due && plans.length) close(plans[0],'cash needed for the loan payment');
+        if (S.bank >= due && E.payLoan(Math.ceil(due*100)/100,'bank').ok) say('Made a loan payment');
+      }
+    }
+    const assets = E.totals().assets;
+    if (assets < E.JOB_LIMIT && S.tick >= S.jobAt && E.oddJob().ok) say('Did an odd job for extra cash');
+    if (assets < 300 && !S.loan && E.loanMax() >= 100){
+      const r = E.takeLoan(Math.min(2000,E.loanMax()));
+      if (r.ok) say(`Nearly broke, borrowed ${usd(r.amt)} from the bank`);
+    }
+    if (!S.shark && S.cash >= 100 && E.transfer('cash', S.cash).ok) say('Moved cash into the bank, where it cannot be stolen');
+  }
+
+  E.on((type,d) => { if (type==='news' && api.on) inbox.push(d); });
+
+  // Runs once after every engine tick while switched on.
+  function step(){
+    const S = E.S;
+    if (!prev) prev = S.a.map(a => a.p);
+    for (const p of [...plans]){
+      const f = fut(p);
+      if (!f){ plans = plans.filter(x => x !== p); say(`${E.CO[p.i].tk} position was closed or liquidated`, p.i); continue; }
+      const tip = p.tip && S.tips.find(t => t.id===p.tip);
+      if (tip && tip.done) close(p, {true:'the tip came true',trap:'the tip was a trap',dud:'the tip was a dud'}[tip.done]);
+      else if (S.tick >= p.until) close(p, 'time is up');
+    }
+    const news = inbox; inbox = [];
+    news.forEach(react);
+    if (S.tick % 20 === 0) chores();
+    if (P.tips && S.tick % 20 === 10) shopTips();
+    prev = S.a.map(a => a.p);
+  }
+
+  const api = {
+    on:false, P, step,
+    get plans(){ return plans; }, get feed(){ return feed; },
+    profit:() => E.netWorth()-startNet, days:() => (E.S.tick-startTick)/E.TPD,
+    // Forget everything: used for a new game or a restored save.
+    reset(){ plans = []; feed = []; inbox = []; prev = null; startNet = E.netWorth(); startTick = E.S.tick; },
+    start(){ api.on = true; inbox = []; prev = null; startNet = E.netWorth(); startTick = E.S.tick; say('Autopilot on. Watching the market.'); },
+    stop(){ api.on = false; inbox = []; },
+    save:() => JSON.stringify({on:api.on, startNet, startTick, plans}),
+    load(text){
+      let d; try { d = JSON.parse(text); } catch {}
+      if (!d || !Array.isArray(d.plans)) return;
+      plans = d.plans.filter(p => p && E.S.futs.some(f => f.id===p.id && f.i===p.i && f.dir===p.dir) && Number.isFinite(p.until));
+      startNet = Number.isFinite(d.startNet) ? d.startNet : E.netWorth();
+      startTick = Number.isFinite(d.startTick) ? d.startTick : E.S.tick;
+      inbox = []; prev = null; api.on = d.on === true;
+      if (api.on) say('Autopilot resumed.');
+    },
+  };
+  return api;
+})();
+</script>
+
+<script>
+/* =====================================================================
    UI - rendering, sound, settings, input and the main loops.
    Performance rules:
      * Text is written to the DOM only when it actually changed.
@@ -1129,6 +1324,7 @@ const Engine = (() => {
 'use strict';
 const E = Engine, $ = id => document.getElementById(id);
 const SAVE_KEY = 'deadcat.save', SET_KEY = 'deadcat.settings';
+const BOT_KEY = 'deadcat.bot', UNDO_KEY = 'deadcat.save.before-autopilot';
 const store = {                                     // storage may be blocked
   get(k){ try { return localStorage.getItem(k); } catch { return null; } },
   set(k,v){ try { localStorage.setItem(k,v); return true; } catch { return false; } },
@@ -1675,6 +1871,26 @@ function buildLedger(){
     + (rows.length ? `<div class="scroll"><table><thead><tr><th>Time</th><th>Type</th><th>What happened</th><th class="right">Amount</th></tr></thead><tbody>${rows.map(r => `<tr><td class="num m">${stamp(r.t)}</td><td class="m">${esc(r.cat)}</td><td class="wrap">${esc(r.text)}</td><td class="right num ${r.amt===null?'m':col(r.amt)}">${r.amt===null?'':signed(r.amt)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">Nothing here yet.</div>'));
 }
 
+/* ---------- Autopilot: status bar, log and following its trades on the chart ---------- */
+let botSeen = null;
+function buildBot(){
+  const on = Autopilot.on, feed = Autopilot.feed, b = $('botBtn');
+  setText(b, on?'Autopilot on':'Autopilot off'); setCls(b, 'btn sm'+(on?' on':'')); b.setAttribute('aria-pressed', on);
+  $('botBar').hidden = !on; $('botPanel').hidden = !on && !store.get(UNDO_KEY);
+  if (on){
+    const p = Autopilot.profit();
+    setText($('botText'), !speed ? 'Paused. Pick a speed to let it play.' : feed[0] ? feed[0].text : 'Watching the market.');
+    setText($('botPnl'), `${signed(p)} in ${Autopilot.days().toFixed(1)} days`); setCls($('botPnl'), 'num '+col(p));
+    if (feed[0] !== botSeen){
+      botSeen = feed[0];
+      if (botSeen && botSeen.i >= 0 && ui.tab==='market' && document.activeElement.tagName!=='INPUT' && ui.sel !== botSeen.i) A.sel(botSeen.i);
+    }
+  }
+  if (ui.tab==='market') view($('botFeed'), `${gen}|${feed.length}|${feed[0]?feed[0].t+feed[0].text:''}`, () => feed.length
+    ? feed.map(f => `<div class="news mini"><span class="num">${stamp(f.t)}</span><span>${esc(f.text)}</span></div>`).join('')
+    : '<div class="empty">Nothing yet.</div>');
+}
+
 /* ---------- Render the visible tab only ---------- */
 const TABS = {
   market(){ buildWatch(); buildChartHead(); buildTicket(); buildPositions($('posMarket')); buildMini(); drawSparks(); },
@@ -1686,6 +1902,7 @@ function render(){
   const d = snap().net-S.dayNet;
   setText($('hDay'), signed(d)+' today'); setCls($('hDay'), 'num '+col(d));
   setCls($('hNet'), 'num '+(snap().net<0?'r':'')); setCls($('hDebt'), 'num '+(snap().debt?'r':'m'));
+  buildBot();
   TABS[ui.tab]();
 }
 function showTab(t){
@@ -1730,6 +1947,7 @@ function helpModal(){
     <p><b>Bank money</b> is safe and is what you trade with. <b>Cash</b> buys tips and street deals, but carrying more than $1,000 gets you noticed.</p>
     <p><b>News moves prices.</b> Chatter sometimes comes first, and rumors are often wrong.</p>
     <p><b>Futures</b> multiply gains and losses. If a position is liquidated you lose its margin and fees, never more. If you go broke, the bank or the loan shark will help. At a price.</p>
+    <p><b>Autopilot</b> at the top plays for you. Switch it on or off at any time.</p>
     <p class="m">Space bar pauses. The game saves itself and stops while this tab is hidden. If it feels slow, pick the Low preset in Settings.</p>`, btn('Start trading','closeModal','','on'));
 }
 
@@ -1740,6 +1958,23 @@ const done = (r, okTitle, okText='', cls='g') => {
 };
 const clear = (...ids) => ids.forEach(id => { form[id] = ''; if ($(id)) $(id).value = ''; });
 const A = {
+  bot(){
+    if (Autopilot.on){
+      Autopilot.stop(); save();
+      const n = Autopilot.plans.length;
+      toast('Autopilot off', n ? `${n} of its positions are still open and are now yours to manage.` : 'You are in control.', 'a');
+      return;
+    }
+    if (!store.set(UNDO_KEY, E.save())) toast('No undo copy','Your browser is blocking storage, so this cannot be undone.','a');
+    Autopilot.start(); save();
+    toast('Autopilot on', 'It now trades this save. Undo is in the autopilot log.', 'a');
+  },
+  botUndoAsk(){ modal('Undo autopilot?','<p>This goes back to your save from the last time you switched the autopilot on. Everything since then is lost, good or bad.</p>',btn('Cancel','closeModal')+btn('Go back to that save','botUndo','','sell')); },
+  botUndo(){
+    closeModal();
+    if (!E.load(store.get(UNDO_KEY))) return toast('No earlier save found','','a');
+    Autopilot.stop(); Autopilot.reset(); started(); save(); toast('Save restored','The autopilot is off.');
+  },
   tab:showTab, speed:v => setSpeed(+v), settings:settingsModal, closeModal,
   mute(){ cfg.sound = !cfg.sound; applySettings(); },
   sel(v){ ui.sel = +v; clear('fQty','fStop','fCon'); }, ctype(v){ ui.candles = v==='1'; },
@@ -1782,7 +2017,7 @@ const A = {
   vol(v,el){ cfg.vol = +el.value; applySettings(); sfx('click'); },
   go(v){ closeModal(); showTab(v); },
   resetAsk(){ modal('Reset game?','<p>This deletes your save and starts over with $10,000. It cannot be undone.</p>',btn('Cancel','closeModal')+btn('Delete save and restart','resetGo','','sell')); },
-  resetGo(){ E.newGame(); started(); closeModal(); save(); toast('New game started'); },
+  resetGo(){ E.newGame(); Autopilot.reset(); started(); closeModal(); save(); toast('New game started'); },
 };
 document.addEventListener('click', e => {
   const b = e.target.closest('[data-act]');
@@ -1822,10 +2057,12 @@ E.on((type,d) => {
   else if (type==='robbed'){ toast(d.title,d.text,'r'); sfx('alert'); shake(9); }
   else if (type==='warn'){ toast(d.title,d.text,'a'); sfx('alert'); }
   else if (type==='info') toast(d.title,d.text);
+  else if (type==='seized' && Autopilot.on){ toast('Assets seized',d.text,'r'); sfx('liq'); }
   else if (type==='seized'){ modal('Assets seized',`<p>${esc(d.text)}</p>`,btn('Go to the bank','go','bank','on')); sfx('liq'); shake(14); }
   else if (type==='debtfree'){ toast(`${d.who} debt cleared`, `${money(d.principal)} repaid in ${d.days} days. Net worth went from ${money(d.from)} to ${money(d.to)}.`, 'g'); banner('Debt free', `${money(d.paid)} repaid`, 'g'); sfx('big'); burst(); saveSoon(); }
   else if (type==='milestone'){ toast('Milestone reached', `Your net worth passed ${money(d.at)}`, 'g'); banner(money(d.at),'Net worth milestone','g'); sfx('big'); burst(); }
   else if (type==='tier') toast('New tier: '+d.n, `${d.life}. Leverage up to ${d.lev}x.`, 'a');
+  else if (type==='wiped' && Autopilot.on) toast('Wiped out','The autopilot will try to work its way back.','r');
   else if (type==='wiped'){
     modal('You are wiped out','<p>There is almost nothing left. This is not the end, it is the middle.</p><p>Borrow from the bank while your credit is still good. If they refuse, the loan shark never does. Odd jobs on the street pay a little too.</p>', btn('Visit the street','go','street')+btn('Go to the bank','go','bank','on'));
     sfx('liq'); shake(16);
@@ -1836,6 +2073,7 @@ E.on((type,d) => {
 let saveTimer = 0, saveWarned = false;
 function save(){
   clearTimeout(saveTimer); saveTimer = 0;
+  store.set(BOT_KEY, Autopilot.save());
   if (!store.set(SAVE_KEY, E.save()) && !saveWarned){ saveWarned = true; toast('Progress cannot be saved','Your browser is blocking storage for this page.','a'); }
 }
 function saveSoon(){ if (!saveTimer) saveTimer = setTimeout(save, 1200); }
@@ -1865,7 +2103,7 @@ setInterval(() => {
   simLast = now;
   if (document.hidden || modalOpen || !speed) return;
   simAcc += dt*speed;
-  while (simAcc >= STEP && !modalOpen){ simAcc -= STEP; E.tick(); }
+  while (simAcc >= STEP && !modalOpen){ simAcc -= STEP; E.tick(); if (Autopilot.on) Autopilot.step(); }
   if (modalOpen) simAcc = 0;
 }, 50);
 
@@ -1900,6 +2138,7 @@ function started(){
 }
 const saved = store.get(SAVE_KEY), loaded = saved && E.load(saved);
 if (!loaded) E.newGame();
+Autopilot.reset(); if (loaded) Autopilot.load(store.get(BOT_KEY));
 started(); setSpeed(1); showTab('market'); applySettings();
 if (!loaded) helpModal(); else toast('Welcome back','Your game continues where you left it.');
 if (saved && !loaded) toast('Save could not be read','It was damaged, so a new game was started.','a');
